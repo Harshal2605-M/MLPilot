@@ -24,6 +24,18 @@ LOWER_IS_BETTER = {
     "rmse",
 }
 
+METRIC_MAPPING = {
+    "accuracy": "accuracy",
+    "precision": "precision_weighted",
+    "recall": "recall_weighted",
+    "f1": "f1_weighted",
+    "r2": "r2",
+    "mae": "mae",
+    "mse": "mse",
+    "rmse": "rmse",
+}
+
+PLANNER_ALLOWED_METRICS = set(METRIC_MAPPING.keys())
 
 def validate_metric_configuration(metric_configuration):
     """
@@ -39,11 +51,11 @@ def validate_metric_configuration(metric_configuration):
     if not primary_metric:
         raise ValueError("Primary metric is required")
 
-    if primary_metric not in HIGHER_IS_BETTER | LOWER_IS_BETTER:
+    if primary_metric not in PLANNER_ALLOWED_METRICS:
         raise ValueError(f"Unsupported primary metric: {primary_metric}")
 
     if secondary_metric is not None:
-        if secondary_metric not in HIGHER_IS_BETTER | LOWER_IS_BETTER:
+        if secondary_metric not in PLANNER_ALLOWED_METRICS:
             raise ValueError(
                 f"Unsupported secondary metric: {secondary_metric}"
             )
@@ -84,7 +96,8 @@ def rank_models(model_results, metric_configuration, top_n=3):
         metrics = result.get("metrics", {})
 
         # Primary metric must exist and be a valid finite number
-        primary_value = metrics.get(primary_metric)
+        primary_key = METRIC_MAPPING[primary_metric]
+        primary_value = metrics.get(primary_key)
 
         if (
             isinstance(primary_value, bool)
@@ -99,7 +112,8 @@ def rank_models(model_results, metric_configuration, top_n=3):
         secondary_value = None
 
         if secondary_metric is not None:
-            value = metrics.get(secondary_metric)
+            secondary_key = METRIC_MAPPING[secondary_metric]
+            value = metrics.get(secondary_key)
 
             if (
                 isinstance(value, (int, float))
