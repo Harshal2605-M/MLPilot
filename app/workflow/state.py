@@ -1,0 +1,43 @@
+
+from typing import Any, Literal, TypedDict
+
+from app.schemas.experiment_plan import ExperimentPlan
+
+
+class ExperimentState(TypedDict, total=False):
+    # Experiment identification
+    experiment_id: str
+
+    # Dataset information
+    dataset_reference: str
+    target_column: str
+    use_case: str
+
+    # Dataset analysis
+    task_type: Literal["classification", "regression"]
+    dataset_intelligence: dict[str, Any]
+
+    # Experiment planning
+    current_plan: ExperimentPlan | None
+    plan_version: int
+    plan_history: list[dict[str, Any]]
+    clarification_question: str
+
+    # Human-in-the-loop decisions
+    user_feedback: dict[str, Any]
+    approval_status: Literal[
+        "pending",
+        "approved",
+        "revision_requested",
+        "rejected",
+        "cancelled",
+    ]
+
+    # Experiment execution
+    execution_status: Literal[
+        "not_started",
+        "running",
+        "completed",
+        "failed",
+    ]
+    experiment_results: dict[str, Any]

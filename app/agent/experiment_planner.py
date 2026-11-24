@@ -24,6 +24,7 @@ def validate_planner_inputs(
 
     return True, None
 
+
 def build_planner_prompt(
     use_case,
     task_type,
@@ -31,11 +32,42 @@ def build_planner_prompt(
 ):
     """Build the prompt for LLM-based metric selection."""
 
-    return dedent (f"""
+    return dedent(f"""
     You are the Experiment Planner for MLPilot.
 
     Your responsibility is to select evaluation metrics based on
     the user's business objective and dataset characteristics.
+
+    IMPORTANT OUTPUT FORMAT:
+
+    Return a valid JSON object matching this exact structure:
+
+    {{
+        "status": "plan_generated",
+        "clarification_question": null,
+        "plan": {{
+            "task_type": "classification or regression",
+            "primary_metric": "selected metric",
+            "secondary_metric": "selected metric or null",
+            "reasoning": "Evidence-based explanation"
+        }}
+    }}
+
+    For clarification requests, return:
+
+    {{
+        "status": "needs_clarification",
+        "clarification_question": "Specific question for the user",
+        "plan": null
+    }}
+
+    STRICT RULES:
+    1. Always include the outer "status" field.
+    2. Always put experiment metrics inside the "plan" object.
+    3. Never put task_type or metrics at the root level.
+    4. Include all required fields.
+    5. Return JSON only. No Markdown code fences.
+    6. Follow the existing metric selection rules.
 
     USER USE CASE:
     {use_case}
@@ -74,13 +106,13 @@ def build_planner_prompt(
     10. If the use case is missing or insufficiently clear,
         request clarification instead of guessing.
     11. For classification, precision, recall and f1 represent
-    weighted-average metrics when used for Python ranking.
+        weighted-average metrics when used for Python ranking.
 
     IMPORTANT:
     - Return status as either needs_clarification or plan_generated.
     - If clarification is needed, provide a specific question and no plan.
     - If the plan is generated, provide the task type, primary metric,
-    optional secondary metric and reasoning.
+      optional secondary metric and reasoning.
     """)
 
 
@@ -118,7 +150,8 @@ def generate_experiment_plan(
 
     # 5. Configure structured output.
     structured_llm = llm.with_structured_output(
-        PlannerResponse
+        PlannerResponse,
+        method="json_mode",
     )
 
     # 6. Generate the structured response.
@@ -131,6 +164,97 @@ def generate_experiment_plan(
     ):
         raise ValueError(
             "LLM generated a plan for an incorrect task type."
+        )
+
+    return response
+
+
+
+def revise_experiment_plan(
+    current_plan,
+    user_feedback,
+    use_case,
+    task_type,
+    dataset_intelligence,
+):
+    """Revise an existing experiment plan using human feedback."""
+
+    if not isinstance(user_feedback, str) or not user_feedback.strip():
+        raise ValueError("Revision feedback must not be empty.")
+
+    if task_type not in {"classification", "regression"}:
+        raise ValueError("Invalid task type.")
+
+    if current_plan.task_type != task_type:
+        raise ValueError("Current plan task type mismatch.")
+
+    if not isinstance(dataset_intelligence, dict) or not dataset_intelligence:
+        raise ValueError("Dataset Intelligence must be a non-empty dictionary.")
+
+    if not isinstance(use_case, str) or not use_case.strip():
+        raise ValueError("Use case must not be empty.")
+
+    prompt = dedent(f"""
+    You are the Experiment Planner for MLPilot.
+
+    Your task is to revise an existing experiment plan
+    using the user's feedback.
+
+    CURRENT EXPERIMENT PLAN:
+    {current_plan.model_dump_json(indent=2)}
+
+    USER FEEDBACK:
+    {user_feedback}
+
+    USER USE CASE:
+    {use_case}
+
+    TASK TYPE:
+    {task_type}
+
+    DATASET INTELLIGENCE:
+    {json.dumps(dataset_intelligence, indent=2, default=str)}
+
+    RULES:
+    1. Return a valid JSON object matching PlannerResponse.
+    2. Return status as plan_generated.
+    3. Preserve the existing task type.
+    4. Follow the user's feedback where it is valid.
+    5. Select metrics only from the existing allowed metric list.
+    6. Select one primary metric.
+    7. Select an optional secondary metric.
+    8. Primary and secondary metrics must be different.
+    9. Provide evidence-based reasoning.
+    10. Do not invent dataset statistics.
+    11. Do not select models or preprocessing techniques.
+    12. Do not blindly follow feedback that conflicts with
+        the task type or supported metrics.
+    13. Return JSON only.
+
+    For classification, allowed metrics:
+    accuracy, precision, recall, f1
+
+    For regression, allowed metrics:
+    r2, mae, mse, rmse
+    """)
+
+    llm = get_llm()
+
+    structured_llm = llm.with_structured_output(
+        PlannerResponse,
+        method="json_mode",
+    )
+
+    response = structured_llm.invoke(prompt)
+
+    if response.status != "plan_generated":
+        raise ValueError(
+            "AI revision must produce a valid experiment plan."
+        )
+
+    if response.plan.task_type != task_type:
+        raise ValueError(
+            "Revised plan task type does not match detected task type."
         )
 
     return response

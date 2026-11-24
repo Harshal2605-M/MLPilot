@@ -1,13 +1,46 @@
-
+from types import SimpleNamespace
 import pandas as pd
 import pytest
 
 from sklearn.linear_model import LogisticRegression, LinearRegression
-
+from app.schemas.experiment_plan import ExperimentPlan
 from app.ml.engine import run_baseline_experiment
 
+@pytest.fixture
+def mock_planner(monkeypatch):
 
-def test_engine_trains_classification_model():
+    def fake_generate_experiment_plan(
+        use_case,
+        task_type,
+        dataset_intelligence,
+    ):
+
+        if task_type == "classification":
+            primary_metric = "f1"
+            secondary_metric = "accuracy"
+        else:
+            primary_metric = "mae"
+            secondary_metric = "rmse"
+
+        plan = ExperimentPlan(
+            task_type=task_type,
+            primary_metric=primary_metric,
+            secondary_metric=secondary_metric,
+            reasoning="Metrics selected for the detected ML task.",
+        )
+
+        return SimpleNamespace(
+            status="plan_generated",
+            clarification_question=None,
+            plan=plan,
+        )
+
+    monkeypatch.setattr(
+        "app.ml.engine.generate_experiment_plan",
+        fake_generate_experiment_plan,
+    )
+
+def test_engine_trains_classification_model(mock_planner):
     df = pd.DataFrame({
         "Age": [20, 25, 30, 35, 40, 45, 50, 55, 60, 65],
         "City": [
@@ -31,7 +64,7 @@ def test_engine_trains_classification_model():
     assert len(result["y_test"]) == 2
 
 
-def test_engine_trains_regression_model():
+def test_engine_trains_regression_model(mock_planner):
     df = pd.DataFrame({
         "Area": [
             500, 600, 700, 800, 900,
@@ -77,7 +110,7 @@ def test_engine_requires_confirmation_for_uncertain_task():
         )
 
 
-def test_engine_accepts_explicit_uncertain_task():
+def test_engine_accepts_explicit_uncertain_task(mock_planner):
     df = pd.DataFrame({
         "Feature": list(range(10)),
         "Target": [1, 2, 3, 1, 2, 3, 1, 2, 3, 1],

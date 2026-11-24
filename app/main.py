@@ -81,6 +81,19 @@ async def run_experiment(
             use_case=use_case,
         )
 
+        if result["status"] == "needs_clarification":
+            response = {
+                "status": "needs_clarification",
+                "clarification_question": result["clarification_question"],
+                "task_type": result["task_type"],
+                "target_column": result["target_column"],
+                "use_case": result["use_case"],
+                "dataset_intelligence": result["dataset_intelligence"],
+                "message": "Additional information is required before generating the experiment plan.",
+            }
+
+            return jsonable_encoder(make_json_safe(response))
+
         # Extract serializable results for each model.
         model_results = {
             model_name: {

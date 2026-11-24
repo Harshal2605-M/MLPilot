@@ -87,6 +87,7 @@ def run_baseline_experiment(
     # 5. Analyze training features only.
     numerical_analysis = analyze_numeric_features(X_train)
 
+
     categorical_analysis = analyze_categorical_features(
         X_train,
         ordinal_categories=ordinal_categories,

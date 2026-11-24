@@ -1,0 +1,127 @@
+from langgraph.types import Command
+
+from app.workflow.graph import build_experiment_graph
+from app.schemas.experiment_plan import ExperimentPlan
+from app.schemas.planner_response import PlannerResponse
+
+
+def test_graph_pauses_for_human_approval(monkeypatch):
+
+    mock_response = PlannerResponse(
+        status="plan_generated",
+        plan=ExperimentPlan(
+            task_type="classification",
+            primary_metric="accuracy",
+            secondary_metric="f1",
+            reasoning=(
+                "Accuracy measures overall correctness, "
+                "while F1 balances precision and recall."
+            ),
+        ),
+    )
+
+    def mock_generate_plan(**kwargs):
+        return mock_response
+
+    monkeypatch.setattr(
+        "app.workflow.nodes.generate_experiment_plan",
+        mock_generate_plan,
+    )
+
+    graph = build_experiment_graph()
+
+    initial_state = {
+        "experiment_id": "test-experiment-001",
+        "use_case": "Predict customer churn",
+        "task_type": "classification",
+        "dataset_intelligence": {},
+    }
+
+    config = {
+        "configurable": {
+            "thread_id": "test-experiment-001"
+        }
+    }
+
+    result = graph.invoke(initial_state, config=config)
+
+    # Verify that execution paused at human approval
+    assert "__interrupt__" in result
+
+    interrupt_data = result["__interrupt__"][0].value
+
+    # Verify interrupt payload
+    assert interrupt_data["message"] == (
+        "Please review the experiment plan and choose an action."
+    )
+
+    assert interrupt_data["plan_version"] == 1
+
+    assert interrupt_data["available_actions"] == [
+        "approve",
+        "request_revision",
+        "manual_edit",
+        "reject",
+        "cancel",
+    ]
+
+    assert interrupt_data["experiment_plan"]["primary_metric"] == "accuracy"
+
+
+def test_graph_resumes_after_human_decision(monkeypatch):
+
+    mock_response = PlannerResponse(
+        status="plan_generated",
+        plan=ExperimentPlan(
+            task_type="classification",
+            primary_metric="accuracy",
+            secondary_metric="f1",
+            reasoning=(
+                "Accuracy measures overall correctness, "
+                "while F1 balances precision and recall."
+            ),
+        ),
+    )
+
+    def mock_generate_plan(**kwargs):
+        return mock_response
+
+    monkeypatch.setattr(
+        "app.workflow.nodes.generate_experiment_plan",
+        mock_generate_plan,
+    )
+
+    graph = build_experiment_graph()
+
+    initial_state = {
+        "experiment_id": "test-experiment-002",
+        "use_case": "Predict customer churn",
+        "task_type": "classification",
+        "dataset_intelligence": {},
+    }
+
+    config = {
+        "configurable": {
+            "thread_id": "test-experiment-002"
+        }
+    }
+
+    # First invocation: workflow pauses
+    paused_result = graph.invoke(initial_state, config=config)
+
+    assert "__interrupt__" in paused_result
+
+    # Human approves the plan
+    decision = {
+        "action": "approve",
+        "feedback": "The experiment plan looks good.",
+    }
+
+    # Resume the same workflow using the same thread ID
+    resumed_result = graph.invoke(
+        Command(resume=decision),
+        config=config,
+    )
+
+    assert resumed_result["user_feedback"] == decision
+    assert resumed_result["execution_status"] == "not_started"

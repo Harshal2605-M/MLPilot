@@ -1,0 +1,259 @@
+from langgraph.types import interrupt
+from app.agent.experiment_planner import (
+    generate_experiment_plan,
+    revise_experiment_plan,
+)
+from app.workflow.state import ExperimentState
+from app.schemas.experiment_plan import ExperimentPlan
+from app.ml.ranking import validate_metric_configuration
+
+
+def initialize_experiment(state: ExperimentState) -> dict:
+    return {
+        "plan_version": 0,
+        "plan_history": [],
+        "approval_status": "pending",
+        "execution_status": "not_started",
+        "experiment_results": {},
+    }
+
+
+def generate_plan_node(state: ExperimentState) -> dict:
+    """Generate an experiment plan using the M3 Experiment Planner."""
+
+    response = generate_experiment_plan(
+        use_case=state.get("use_case", ""),
+        task_type=state["task_type"],
+        dataset_intelligence=state["dataset_intelligence"],
+    )
+
+    if response.status == "needs_clarification":
+        return {
+            "clarification_question": response.clarification_question,
+            "current_plan": None,
+        }
+
+    return {
+        "current_plan": response.plan,
+        "plan_version": 1,
+        "plan_history": [
+            response.plan.model_dump()
+        ],
+        "clarification_question": "",
+    }
+
+def validate_plan_node(state: ExperimentState) -> dict:
+    """Validate the generated experiment plan before human approval."""
+
+    plan = state.get("current_plan")
+
+    if plan is None:
+        raise ValueError("Cannot validate an empty experiment plan.")
+
+    if plan.task_type != state["task_type"]:
+        raise ValueError(
+            "Experiment plan task type does not match detected task type."
+        )
+
+    metric_configuration = {
+        "primary_metric": plan.primary_metric,
+        "secondary_metric": plan.secondary_metric,
+    }
+
+    validate_metric_configuration(metric_configuration)
+
+    if not plan.reasoning or len(plan.reasoning.strip()) < 10:
+        raise ValueError("Plan reasoning must contain meaningful information.")
+
+    return {
+        "approval_status": "pending",
+    }
+
+def route_after_plan(state: ExperimentState) -> str:
+    """Determine the next node based on the planner response."""
+
+    if state.get("clarification_question"):
+        return "clarification"
+
+    if state.get("current_plan") is not None:
+        return "validate_plan"
+
+    raise ValueError(
+        "Planner returned neither a plan nor a clarification question."
+    )
+
+
+def clarification_node(state: ExperimentState) -> dict:
+    """Mark the experiment as waiting for user clarification."""
+    return {
+        "approval_status": "pending",
+    }
+
+
+def await_approval_node(state: ExperimentState) -> dict:
+    """Pause workflow and wait for human approval."""
+
+    user_decision = interrupt({
+        "message": "Please review the experiment plan and choose an action.",
+        "experiment_plan": state["current_plan"].model_dump(),
+        "plan_version": state["plan_version"],
+        "available_actions": [
+            "approve",
+            "request_revision",
+            "manual_edit",
+            "reject",
+            "cancel",
+        ],
+    })
+
+    return {
+        "user_feedback": user_decision,
+    }
+
+def process_approval_decision_node(state: ExperimentState) -> dict:
+    """Validate and process the human approval decision."""
+
+    decision = state.get("user_feedback")
+
+    if not isinstance(decision, dict):
+        raise ValueError("User decision must be a dictionary.")
+
+    action = decision.get("action")
+
+    valid_actions = {
+        "approve",
+        "request_revision",
+        "manual_edit",
+        "reject",
+        "cancel",
+    }
+
+    if action not in valid_actions:
+        raise ValueError(f"Invalid approval action: {action}")
+
+    status_mapping = {
+        "approve": "approved",
+        "request_revision": "revision_requested",
+        "manual_edit": "revision_requested",
+        "reject": "rejected",
+        "cancel": "cancelled",
+    }
+
+    return {
+        "approval_status": status_mapping[action],
+    }
+
+def route_after_approval(state: ExperimentState) -> str:
+    """Route workflow based on the human approval decision."""
+
+    decision = state.get("user_feedback", {})
+    action = decision.get("action")
+
+    if action == "approve":
+        return "execute_experiment"
+
+    if action == "request_revision":
+        return "ai_revision"
+
+    if action == "manual_edit":
+        return "manual_edit"
+
+    if action == "reject":
+        return "rejected"
+
+    if action == "cancel":
+        return "cancelled"
+
+    raise ValueError(f"Cannot route invalid approval action: {action}")
+
+def ai_revision_node(state: ExperimentState) -> dict:
+    """Generate a revised experiment plan using AI feedback."""
+
+    current_plan = state.get("current_plan")
+    user_feedback = state.get("user_feedback")
+
+    if current_plan is None:
+        raise ValueError("No existing experiment plan to revise.")
+
+    if not isinstance(user_feedback, dict):
+        raise ValueError("Invalid user feedback.")
+
+    if user_feedback.get("action") != "request_revision":
+        raise ValueError("AI revision was not requested.")
+
+    feedback_text = user_feedback.get("feedback")
+
+    if not isinstance(feedback_text, str) or not feedback_text.strip():
+        raise ValueError("Revision feedback must not be empty.")
+
+    response = revise_experiment_plan(
+        current_plan=current_plan,
+        user_feedback=feedback_text,
+        use_case=state["use_case"],
+        task_type=state["task_type"],
+        dataset_intelligence=state["dataset_intelligence"],
+    )
+
+    revised_plan = response.plan
+
+    if revised_plan is None:
+        raise ValueError("AI did not generate a revised plan.")
+
+    new_version = state["plan_version"] + 1
+
+    return {
+        "current_plan": revised_plan,
+        "plan_version": new_version,
+        "plan_history": state.get("plan_history", [])
+        + [revised_plan.model_dump()],
+        "approval_status": "pending",
+        "user_feedback": {},
+    }
+
+def manual_edit_node(state: ExperimentState) -> dict:
+    """Apply user-provided edits to the experiment plan."""
+
+    current_plan = state.get("current_plan")
+    user_feedback = state.get("user_feedback")
+
+    if current_plan is None:
+        raise ValueError("No existing experiment plan to edit.")
+
+    if not isinstance(user_feedback, dict):
+        raise ValueError("Invalid user feedback.")
+
+    if user_feedback.get("action") != "manual_edit":
+        raise ValueError("Manual editing was not requested.")
+
+    edits = user_feedback.get("edits")
+
+    if not isinstance(edits, dict) or not edits:
+        raise ValueError("Manual edits must be a non-empty dictionary.")
+
+    allowed_fields = {
+        "primary_metric",
+        "secondary_metric",
+        "reasoning",
+    }
+
+    if not set(edits).issubset(allowed_fields):
+        raise ValueError("Unsupported fields in manual edits.")
+
+    updated_data = current_plan.model_dump()
+    updated_data.update(edits)
+
+    updated_plan = ExperimentPlan.model_validate(updated_data)
+
+    if updated_plan.task_type != state["task_type"]:
+        raise ValueError("Edited plan task type mismatch.")
+
+    new_version = state["plan_version"] + 1
+
+    return {
+        "current_plan": updated_plan,
+        "plan_version": new_version,
+        "plan_history": state.get("plan_history", [])
+        + [updated_plan.model_dump()],
+        "approval_status": "pending",
+        "user_feedback": {},
+    }
