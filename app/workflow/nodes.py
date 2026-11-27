@@ -1,3 +1,5 @@
+import json
+
 from langgraph.types import interrupt
 from app.agent.experiment_planner import (
     generate_experiment_plan,
@@ -6,6 +8,8 @@ from app.agent.experiment_planner import (
 from app.workflow.state import ExperimentState
 from app.schemas.experiment_plan import ExperimentPlan
 from app.ml.ranking import validate_metric_configuration
+from app.services.dataset_service import load_dataset
+from app.ml.engine import run_baseline_experiment
 
 
 def initialize_experiment(state: ExperimentState) -> dict:
@@ -257,3 +261,80 @@ def manual_edit_node(state: ExperimentState) -> dict:
         "approval_status": "pending",
         "user_feedback": {},
     }
+
+
+
+def execute_experiment_node(state: ExperimentState) -> dict:
+    """Execute the ML experiment using the approved experiment plan."""
+
+    if state["approval_status"] != "approved":
+        raise ValueError(
+            "Experiment cannot execute without human approval."
+        )
+
+    current_plan = state["current_plan"]
+
+    if current_plan is None:
+        raise ValueError("Approved experiment plan is missing.")
+
+    # 1. Load the stored dataset.
+    df = load_dataset(state["dataset_reference"])
+
+    # 2. Execute M2 using human-approved metrics.
+    result = run_baseline_experiment(
+        df=df,
+        target_column=state["target_column"],
+        selected_task_type=state["task_type"],
+        use_case=state["use_case"],
+        primary_metric=current_plan.primary_metric,
+        secondary_metric=current_plan.secondary_metric,
+    )
+
+    # 3. Convert M2 output into a JSON-safe summary.
+    experiment_summary = build_experiment_summary(result)
+
+    # 4. Update workflow execution status.
+    if result["status"] == "completed":
+        execution_status = "completed"
+    elif result["status"] == "partially_completed":
+        execution_status = "completed"
+    else:
+        execution_status = "failed"
+
+    # 5. Return only serializable results.
+    return {
+        "execution_status": execution_status,
+        "experiment_results": experiment_summary,
+    }
+
+
+def build_experiment_summary(result: dict) -> dict:
+    """Convert M2 output into a JSON-safe experiment summary."""
+
+    model_results = {}
+
+    for model_name, model_result in result["model_results"].items():
+        model_results[model_name] = {
+            "status": model_result["status"],
+            "evaluation_metrics": model_result["evaluation_metrics"],
+            "error": model_result["error"],
+        }
+    summary = {
+        "status": result["status"],
+            "task_type": result["task_type"],
+            "target_column": result["target_column"],
+            "use_case": result["use_case"],
+            "metric_configuration": result["metric_configuration"],
+            "ranking": result["ranking"],
+            "successful_models": result["successful_models"],
+            "failed_models": result["failed_models"],
+            "total_models": result["total_models"],
+            "model_results": model_results,
+            "numerical_analysis": result["numerical_analysis"],
+            "categorical_analysis": result["categorical_analysis"],
+            "excluded_features": result["excluded_features"],
+            "dataset_intelligence": result["dataset_intelligence"],
+    }
+    json.dumps(summary)
+    return summary
+

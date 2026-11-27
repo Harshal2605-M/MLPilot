@@ -9,7 +9,7 @@ from app.schemas.planner_response import PlannerResponse
 
 
 def test_complete_ai_revision_cycle():
-    # Initial experiment plan - Version 1
+
     initial_plan = ExperimentPlan(
         task_type="classification",
         primary_metric="accuracy",
@@ -20,7 +20,6 @@ def test_complete_ai_revision_cycle():
         ),
     )
 
-    # Revised experiment plan - Version 2
     revised_plan = ExperimentPlan(
         task_type="classification",
         primary_metric="f1",
@@ -40,8 +39,6 @@ def test_complete_ai_revision_cycle():
         status="plan_generated",
         plan=revised_plan,
     )
-
-    graph = build_experiment_graph()
 
     config = {
         "configurable": {
@@ -74,13 +71,26 @@ def test_complete_ai_revision_cycle():
             "app.workflow.nodes.generate_experiment_plan",
             return_value=initial_response,
         ) as mock_generate,
+
         patch(
             "app.workflow.nodes.revise_experiment_plan",
             return_value=revised_response,
         ) as mock_revise,
+
+        patch(
+            "app.workflow.graph.execute_experiment_node",
+            return_value={
+                "execution_status": "completed",
+                "experiment_results": {
+                    "status": "completed",
+                },
+            },
+        ) as mock_execute,
     ):
 
-        # 1. Start workflow and generate Version 1
+        graph = build_experiment_graph()
+
+        # 1. Generate Version 1
         result_v1 = graph.invoke(initial_state, config)
 
         assert "__interrupt__" in result_v1
@@ -99,7 +109,7 @@ def test_complete_ai_revision_cycle():
             config,
         )
 
-        # 3. Verify revised plan and version history
+        # 3. Verify revised plan
         assert "__interrupt__" in result_v2
         assert result_v2["plan_version"] == 2
         assert result_v2["current_plan"].primary_metric == "f1"
@@ -119,21 +129,16 @@ def test_complete_ai_revision_cycle():
         )
 
         # 4. Approve Version 2
-        approval_decision = {
-            "action": "approve",
-        }
-
         final_result = graph.invoke(
-            Command(resume=approval_decision),
+            Command(resume={"action": "approve"}),
             config,
         )
 
-        # 5. Verify final approval
+        # 5. Verify execution
         assert final_result["approval_status"] == "approved"
         assert final_result["plan_version"] == 2
-        assert final_result["execution_status"] == "not_started"
+        assert final_result["execution_status"] == "completed"
 
-        # 6. Verify planner calls
         mock_generate.assert_called_once()
         mock_revise.assert_called_once()
-
+        mock_execute.assert_called_once()

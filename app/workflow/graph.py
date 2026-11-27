@@ -11,7 +11,9 @@ from app.workflow.nodes import (
     await_approval_node,
     process_approval_decision_node,
     route_after_approval,
-    ai_revision_node,  
+    ai_revision_node,
+    manual_edit_node, 
+    execute_experiment_node, 
 )
 
 
@@ -29,6 +31,8 @@ def build_experiment_graph():
         process_approval_decision_node,
     )
     builder.add_node("ai_revision", ai_revision_node)
+    builder.add_node("manual_edit", manual_edit_node)
+    builder.add_node("execute_experiment", execute_experiment_node)
 
     # Define execution sequence
     builder.add_edge(START, "initialize")
@@ -58,15 +62,17 @@ def build_experiment_graph():
         "process_approval_decision",
         route_after_approval,
         {
-            "execute_experiment": END,
+            "execute_experiment": "execute_experiment",
             "ai_revision": "ai_revision",
-            "manual_edit": END,
+            "manual_edit": "manual_edit",
             "rejected": END,
             "cancelled": END,
         },
     )
     builder.add_edge("ai_revision", "validate_plan")
-
+    builder.add_edge("manual_edit", "validate_plan")
+    builder.add_edge("execute_experiment", END)
+    
     checkpointer = MemorySaver()
 
     return builder.compile(checkpointer=checkpointer)

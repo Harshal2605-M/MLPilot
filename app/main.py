@@ -1,20 +1,29 @@
 import math
-import pandas as pd
-from io import BytesIO
+from uuid import uuid4
+
 import numpy as np
+
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.encoders import jsonable_encoder
+from langgraph.types import Command
 
-
+from app.schemas.workflow_decision import WorkflowDecision
 from app.config import settings
 from app.ml.profiling import profile_dataset
-from app.services.dataset_service import read_csv_upload
 from app.ml.engine import run_baseline_experiment
+from app.services.dataset_service import (
+    read_csv_upload,
+    store_dataset,
+)
+from app.workflow.dataset_context import prepare_workflow_context
+from app.workflow.graph import build_experiment_graph
 
 app = FastAPI(
     title = settings.app_name,
     version = settings.app_version
 )
+
+experiment_graph = build_experiment_graph()
 
 def make_json_safe(value):
     """Convert NumPy values and nested structures into JSON-safe values."""
@@ -144,3 +153,271 @@ async def run_experiment(
             status_code=400,
             detail=str(exc),
         ) from exc
+
+
+@app.post("/workflow/start")
+async def start_experiment_workflow(
+    file: UploadFile = File(...),
+    target_column: str = Form(...),
+    use_case: str | None = Form(None),
+    selected_task_type: str | None = Form(None),
+):
+    try:
+        # 1. Read uploaded CSV.
+        df = await read_csv_upload(file)
+
+        # 2. Store dataset and obtain unique reference.
+        dataset_reference = store_dataset(df)
+
+        # 3. Prepare workflow context.
+        context = prepare_workflow_context(
+            df=df,
+            target_column=target_column,
+            selected_task_type=selected_task_type,
+        )
+
+        # 4. Generate unique experiment ID.
+        experiment_id = str(uuid4())
+
+        # 5. Prepare LangGraph initial state.
+        initial_state = {
+            "experiment_id": experiment_id,
+            "dataset_reference": dataset_reference,
+            "target_column": target_column,
+            "use_case": use_case,
+            "task_type": context["task_type"],
+            "dataset_intelligence": context["dataset_intelligence"],
+            "approval_status": "pending",
+            "execution_status": "not_started",
+        }
+
+        # 6. Configure persistent workflow thread.
+        config = {
+            "configurable": {
+                "thread_id": experiment_id,
+            }
+        }
+
+        # 7. Start LangGraph.
+        result = experiment_graph.invoke(
+            initial_state,
+            config=config,
+        )
+
+        # 8. Handle clarification response.
+        if result.get("clarification_question"):
+            return jsonable_encoder(
+                make_json_safe({
+                    "status": "needs_clarification",
+                    "experiment_id": experiment_id,
+                    "dataset_reference": dataset_reference,
+                    "clarification_question": result["clarification_question"],
+                })
+            )
+
+        # 9. Return generated plan and approval information.
+        return jsonable_encoder(
+            make_json_safe({
+                "status": "awaiting_approval",
+                "experiment_id": experiment_id,
+                "dataset_reference": dataset_reference,
+                "plan_version": result["plan_version"],
+                "experiment_plan": result["current_plan"].model_dump(),
+                "approval_status": result["approval_status"],
+                "message": "Experiment plan generated. Human approval is required.",
+            })
+        )
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+        ) from exc
+
+
+@app.post("/workflow/{experiment_id}/decision")
+async def submit_experiment_decision(
+    experiment_id: str,
+    decision: WorkflowDecision,
+):
+    config = {
+        "configurable": {
+            "thread_id": experiment_id
+        }
+    }
+
+    try:
+        # 1. Check whether the experiment exists.
+        saved_state = experiment_graph.get_state(config)
+
+        if not saved_state.values:
+            raise HTTPException(
+                status_code=404,
+                detail="Experiment not found."
+            )
+
+        # 2. Resume the paused workflow with the user's decision.
+        result = experiment_graph.invoke(
+            Command(
+                resume=decision.model_dump(exclude_none=True)
+            ),
+            config=config,
+        )
+
+        # 3. Check whether the workflow paused for another approval.
+        awaiting_approval = bool(result.get("__interrupt__"))
+
+        current_plan = result.get("current_plan")
+        approval_status = result.get("approval_status")
+        execution_status = result.get("execution_status")
+
+        # 4. Determine the response status and message.
+        if awaiting_approval:
+            response_status = "awaiting_approval"
+            message = "A new plan version is ready for approval."
+
+        elif approval_status == "approved":
+            if execution_status == "failed":
+                response_status = "failed"
+                message = "Experiment execution failed."
+            else:
+                response_status = "completed"
+                message = "Experiment execution finished."
+
+        elif approval_status == "rejected":
+            response_status = "rejected"
+            message = "Experiment plan rejected."
+
+        elif approval_status == "cancelled":
+            response_status = "cancelled"
+            message = "Experiment cancelled."
+
+        else:
+            response_status = approval_status
+            message = "Workflow decision processed."
+
+        # 5. Return the updated workflow information.
+        response = {
+            "experiment_id": experiment_id,
+            "status": response_status,
+            "plan_version": result.get("plan_version"),
+            "experiment_plan": (
+                current_plan.model_dump()
+                if current_plan else None
+            ),
+            "approval_status": approval_status,
+            "execution_status": execution_status,
+            "message": message,
+        }
+
+        return jsonable_encoder(make_json_safe(response))
+
+    except HTTPException:
+        raise
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+        ) from exc
+
+@app.get("/workflow/{experiment_id}")
+async def get_experiment_status(experiment_id: str):
+
+    config = {
+        "configurable": {
+            "thread_id": experiment_id
+        }
+    }
+
+    saved_state = experiment_graph.get_state(config)
+
+    if not saved_state.values:
+        raise HTTPException(
+            status_code=404,
+            detail="Experiment not found."
+        )
+
+    state = saved_state.values
+    current_plan = state.get("current_plan")
+
+    response = {
+        "experiment_id": experiment_id,
+        "approval_status": state.get("approval_status"),
+        "execution_status": state.get("execution_status"),
+        "plan_version": state.get("plan_version"),
+        "current_plan": (
+            current_plan.model_dump()
+            if current_plan else None
+        ),
+        "clarification_question": state.get("clarification_question"),
+    }
+
+    return jsonable_encoder(make_json_safe(response))
+
+@app.get("/workflow/{experiment_id}/history")
+async def get_experiment_plan_history(experiment_id: str):
+
+    config = {
+        "configurable": {
+            "thread_id": experiment_id
+        }
+    }
+
+    saved_state = experiment_graph.get_state(config)
+
+    if not saved_state.values:
+        raise HTTPException(
+            status_code=404,
+            detail="Experiment not found."
+        )
+
+    state = saved_state.values
+
+    return jsonable_encoder(
+        make_json_safe({
+            "experiment_id": experiment_id,
+            "current_version": state.get("plan_version"),
+            "plan_history": state.get("plan_history", []),
+        })
+    )
+
+@app.get("/workflow/{experiment_id}/results")
+async def get_experiment_results(experiment_id: str):
+
+    config = {
+        "configurable": {
+            "thread_id": experiment_id
+        }
+    }
+
+    saved_state = experiment_graph.get_state(config)
+
+    if not saved_state.values:
+        raise HTTPException(
+            status_code=404,
+            detail="Experiment not found."
+        )
+
+    state = saved_state.values
+
+    if state.get("execution_status") == "not_started":
+        raise HTTPException(
+            status_code=409,
+            detail="Experiment has not been executed yet."
+        )
+
+    if state.get("execution_status") == "running":
+        raise HTTPException(
+            status_code=409,
+            detail="Experiment is still running."
+        )
+
+    return jsonable_encoder(
+        make_json_safe({
+            "experiment_id": experiment_id,
+            "approval_status": state.get("approval_status"),
+            "execution_status": state.get("execution_status"),
+            "experiment_results": state.get("experiment_results"),
+        })
+    )

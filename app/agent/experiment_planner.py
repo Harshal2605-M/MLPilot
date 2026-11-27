@@ -1,8 +1,10 @@
+
 import json
 from textwrap import dedent
 
 from app.agent.llm_client import get_llm
 from app.schemas.planner_response import PlannerResponse
+
 
 def validate_planner_inputs(
     use_case,
@@ -46,7 +48,7 @@ def build_planner_prompt(
         "status": "plan_generated",
         "clarification_question": null,
         "plan": {{
-            "task_type": "classification or regression",
+            "task_type": "{task_type}",
             "primary_metric": "selected metric",
             "secondary_metric": "selected metric or null",
             "reasoning": "Evidence-based explanation"
@@ -112,7 +114,7 @@ def build_planner_prompt(
     - Return status as either needs_clarification or plan_generated.
     - If clarification is needed, provide a specific question and no plan.
     - If the plan is generated, provide the task type, primary metric,
-      optional secondary metric and reasoning.
+      optional secondary metric and reasoning inside the plan object.
     """)
 
 
@@ -169,7 +171,6 @@ def generate_experiment_plan(
     return response
 
 
-
 def revise_experiment_plan(
     current_plan,
     user_feedback,
@@ -179,6 +180,7 @@ def revise_experiment_plan(
 ):
     """Revise an existing experiment plan using human feedback."""
 
+    # 1. Validate revision inputs.
     if not isinstance(user_feedback, str) or not user_feedback.strip():
         raise ValueError("Revision feedback must not be empty.")
 
@@ -194,6 +196,7 @@ def revise_experiment_plan(
     if not isinstance(use_case, str) or not use_case.strip():
         raise ValueError("Use case must not be empty.")
 
+    # 2. Build revision prompt.
     prompt = dedent(f"""
     You are the Experiment Planner for MLPilot.
 
@@ -204,10 +207,10 @@ def revise_experiment_plan(
     {current_plan.model_dump_json(indent=2)}
 
     USER FEEDBACK:
-    {user_feedback}
+    {user_feedback.strip()}
 
     USER USE CASE:
-    {use_case}
+    {use_case.strip()}
 
     TASK TYPE:
     {task_type}
@@ -229,15 +232,36 @@ def revise_experiment_plan(
     11. Do not select models or preprocessing techniques.
     12. Do not blindly follow feedback that conflicts with
         the task type or supported metrics.
-    13. Return JSON only.
+    13. Return JSON only. No Markdown code fences.
 
     For classification, allowed metrics:
     accuracy, precision, recall, f1
 
     For regression, allowed metrics:
     r2, mae, mse, rmse
+
+    IMPORTANT OUTPUT FORMAT:
+
+    For a successful revision, return this exact JSON structure:
+
+    {{
+        "status": "plan_generated",
+        "clarification_question": null,
+        "plan": {{
+            "task_type": "{task_type}",
+            "primary_metric": "selected metric",
+            "secondary_metric": "selected metric or null",
+            "reasoning": "Evidence-based explanation."
+        }}
+    }}
+
+    Do not place task_type, primary_metric, secondary_metric,
+    or reasoning at the root level.
+
+    All experiment plan fields must be nested inside "plan".
     """)
 
+    # 3. Initialize LLM and structured output.
     llm = get_llm()
 
     structured_llm = llm.with_structured_output(
@@ -245,8 +269,10 @@ def revise_experiment_plan(
         method="json_mode",
     )
 
+    # 4. Generate revised plan.
     response = structured_llm.invoke(prompt)
 
+    # 5. Validate revised response.
     if response.status != "plan_generated":
         raise ValueError(
             "AI revision must produce a valid experiment plan."

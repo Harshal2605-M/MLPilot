@@ -13,6 +13,7 @@ from app.ml.classification import train_classification_models
 from app.ml.regression import train_regression_models
 from app.agent.experiment_planner import generate_experiment_plan
 
+
 from app.ml.evaluation import (
     evaluate_classification,
     evaluate_regression,
@@ -105,30 +106,45 @@ def run_baseline_experiment(
         excluded_features=excluded_features,
     )
 
-    planner_response = generate_experiment_plan(
+    # 6. Configure experiment metrics.
+
+    if primary_metric is not None:
+
+        # Use metrics from the human-approved experiment plan.
+        metric_configuration = {
+            "primary_metric": primary_metric,
+            "secondary_metric": secondary_metric,
+        }
+
+    else:
+
+        # Legacy behavior for existing M2 callers.
+        planner_response = generate_experiment_plan(
             use_case=use_case,
             task_type=task_type,
             dataset_intelligence=dataset_intelligence,
         )
-    if planner_response.status == "needs_clarification":
-        return {
-            "status": "needs_clarification",
-            "clarification_question": planner_response.clarification_question,
-            "task_type": task_type,
-            "target_column": target_column,
-            "use_case": use_case,
-            "dataset_intelligence": dataset_intelligence,
+
+        if planner_response.status == "needs_clarification":
+            return {
+                "status": "needs_clarification",
+                "clarification_question": planner_response.clarification_question,
+                "task_type": task_type,
+                "target_column": target_column,
+                "use_case": use_case,
+                "dataset_intelligence": dataset_intelligence,
+            }
+
+        experiment_plan = planner_response.plan
+
+        primary_metric = experiment_plan.primary_metric
+        secondary_metric = experiment_plan.secondary_metric
+
+        metric_configuration = {
+            "primary_metric": primary_metric,
+            "secondary_metric": secondary_metric,
         }
         
-    experiment_plan = planner_response.plan
-        
-    primary_metric = experiment_plan.primary_metric
-    secondary_metric = experiment_plan.secondary_metric
-        
-    metric_configuration = {
-        "primary_metric": primary_metric,
-        "secondary_metric": secondary_metric,
-    }
     
     # 6. Extract feature names.
     numerical_columns = list(numerical_analysis.keys())
@@ -267,3 +283,5 @@ def run_baseline_experiment(
         "excluded_features": excluded_features,
         "dataset_intelligence": dataset_intelligence,
     }
+
+

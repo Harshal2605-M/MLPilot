@@ -1,4 +1,5 @@
 from langgraph.types import Command
+from unittest.mock import patch
 
 from app.workflow.graph import build_experiment_graph
 from app.schemas.experiment_plan import ExperimentPlan
@@ -68,6 +69,8 @@ def test_graph_pauses_for_human_approval(monkeypatch):
     assert interrupt_data["experiment_plan"]["primary_metric"] == "accuracy"
 
 
+
+
 def test_graph_resumes_after_human_decision(monkeypatch):
 
     mock_response = PlannerResponse(
@@ -91,10 +94,10 @@ def test_graph_resumes_after_human_decision(monkeypatch):
         mock_generate_plan,
     )
 
-    graph = build_experiment_graph()
-
     initial_state = {
         "experiment_id": "test-experiment-002",
+        "dataset_reference": "b0528858-79ec-4a12-875b-38e82feb65a7",
+        "target_column": "churn",
         "use_case": "Predict customer churn",
         "task_type": "classification",
         "dataset_intelligence": {},
@@ -106,22 +109,49 @@ def test_graph_resumes_after_human_decision(monkeypatch):
         }
     }
 
-    # First invocation: workflow pauses
-    paused_result = graph.invoke(initial_state, config=config)
+    with patch(
+        "app.workflow.graph.execute_experiment_node",
+        return_value={
+            "execution_status": "completed",
+            "experiment_results": {
+                "status": "completed",
+            },
+        },
+    ) as mock_execute:
 
-    assert "__interrupt__" in paused_result
+        # Build graph AFTER applying the mock.
+        graph = build_experiment_graph()
 
-    # Human approves the plan
-    decision = {
-        "action": "approve",
-        "feedback": "The experiment plan looks good.",
-    }
+        # 1. First invocation: workflow pauses.
+        paused_result = graph.invoke(
+            initial_state,
+            config=config,
+        )
 
-    # Resume the same workflow using the same thread ID
-    resumed_result = graph.invoke(
-        Command(resume=decision),
-        config=config,
-    )
+        assert "__interrupt__" in paused_result
+        assert paused_result["approval_status"] == "pending"
+        assert paused_result["execution_status"] == "not_started"
 
-    assert resumed_result["user_feedback"] == decision
-    assert resumed_result["execution_status"] == "not_started"
+        # 2. Human approves the plan.
+        decision = {
+            "action": "approve",
+            "feedback": "The experiment plan looks good.",
+        }
+
+        # 3. Resume the workflow.
+        resumed_result = graph.invoke(
+            Command(resume=decision),
+            config=config,
+        )
+
+        # 4. Verify approval and execution.
+        assert resumed_result["user_feedback"] == decision
+        assert resumed_result["approval_status"] == "approved"
+        assert resumed_result["execution_status"] == "completed"
+
+        assert (
+            resumed_result["experiment_results"]["status"]
+            == "completed"
+        )
+
+        mock_execute.assert_called_once()
