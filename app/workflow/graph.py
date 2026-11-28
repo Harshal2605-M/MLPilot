@@ -17,7 +17,7 @@ from app.workflow.nodes import (
 )
 
 
-def build_experiment_graph():
+def build_experiment_graph(checkpointer=None):
     builder = StateGraph(ExperimentState)
 
     # Register nodes
@@ -72,7 +72,8 @@ def build_experiment_graph():
     builder.add_edge("ai_revision", "validate_plan")
     builder.add_edge("manual_edit", "validate_plan")
     builder.add_edge("execute_experiment", END)
-    
-    checkpointer = MemorySaver()
+
+    if checkpointer is None:
+        checkpointer = MemorySaver()
 
     return builder.compile(checkpointer=checkpointer)

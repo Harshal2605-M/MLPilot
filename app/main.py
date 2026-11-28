@@ -1,11 +1,13 @@
 import math
 from uuid import uuid4
+from contextlib import asynccontextmanager
 
 import numpy as np
 
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi import FastAPI, Request, UploadFile, File, Form, HTTPException
 from fastapi.encoders import jsonable_encoder
 from langgraph.types import Command
+from langgraph.checkpoint.postgres import PostgresSaver
 
 from app.schemas.workflow_decision import WorkflowDecision
 from app.config import settings
@@ -17,13 +19,37 @@ from app.services.dataset_service import (
 )
 from app.workflow.dataset_context import prepare_workflow_context
 from app.workflow.graph import build_experiment_graph
+from app.database import create_connection_pool
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+
+    pool = create_connection_pool()
+
+    try:
+        pool.open(wait=True)
+
+        checkpointer = PostgresSaver(pool)
+        checkpointer.setup()
+
+        app.state.db_pool = pool
+        app.state.checkpointer = checkpointer
+        app.state.experiment_graph = build_experiment_graph(
+            checkpointer=checkpointer
+        )
+
+        yield
+
+    finally:
+        pool.close()
+
 
 app = FastAPI(
-    title = settings.app_name,
-    version = settings.app_version
+    title=settings.app_name,
+    version=settings.app_version,
+    lifespan=lifespan,
 )
 
-experiment_graph = build_experiment_graph()
 
 def make_json_safe(value):
     """Convert NumPy values and nested structures into JSON-safe values."""
@@ -157,6 +183,7 @@ async def run_experiment(
 
 @app.post("/workflow/start")
 async def start_experiment_workflow(
+    request: Request,
     file: UploadFile = File(...),
     target_column: str = Form(...),
     use_case: str | None = Form(None),
@@ -199,7 +226,7 @@ async def start_experiment_workflow(
         }
 
         # 7. Start LangGraph.
-        result = experiment_graph.invoke(
+        result = request.app.state.experiment_graph.invoke(
             initial_state,
             config=config,
         )
@@ -238,6 +265,7 @@ async def start_experiment_workflow(
 @app.post("/workflow/{experiment_id}/decision")
 async def submit_experiment_decision(
     experiment_id: str,
+    request: Request,
     decision: WorkflowDecision,
 ):
     config = {
@@ -248,7 +276,7 @@ async def submit_experiment_decision(
 
     try:
         # 1. Check whether the experiment exists.
-        saved_state = experiment_graph.get_state(config)
+        saved_state = request.app.state.experiment_graph.get_state(config)
 
         if not saved_state.values:
             raise HTTPException(
@@ -257,7 +285,7 @@ async def submit_experiment_decision(
             )
 
         # 2. Resume the paused workflow with the user's decision.
-        result = experiment_graph.invoke(
+        result = request.app.state.experiment_graph.invoke(
             Command(
                 resume=decision.model_dump(exclude_none=True)
             ),
@@ -322,7 +350,10 @@ async def submit_experiment_decision(
         ) from exc
 
 @app.get("/workflow/{experiment_id}")
-async def get_experiment_status(experiment_id: str):
+async def get_experiment_status(
+    experiment_id: str,
+    request: Request,
+):
 
     config = {
         "configurable": {
@@ -330,7 +361,7 @@ async def get_experiment_status(experiment_id: str):
         }
     }
 
-    saved_state = experiment_graph.get_state(config)
+    saved_state = request.app.state.experiment_graph.get_state(config)
 
     if not saved_state.values:
         raise HTTPException(
@@ -356,15 +387,17 @@ async def get_experiment_status(experiment_id: str):
     return jsonable_encoder(make_json_safe(response))
 
 @app.get("/workflow/{experiment_id}/history")
-async def get_experiment_plan_history(experiment_id: str):
-
+async def get_experiment_plan_history(
+    experiment_id: str,
+    request: Request,
+):
     config = {
         "configurable": {
             "thread_id": experiment_id
         }
     }
 
-    saved_state = experiment_graph.get_state(config)
+    saved_state = request.app.state.experiment_graph.get_state(config)
 
     if not saved_state.values:
         raise HTTPException(
@@ -383,15 +416,17 @@ async def get_experiment_plan_history(experiment_id: str):
     )
 
 @app.get("/workflow/{experiment_id}/results")
-async def get_experiment_results(experiment_id: str):
-
+async def get_experiment_results(
+    experiment_id: str,
+    request: Request,
+):
     config = {
         "configurable": {
             "thread_id": experiment_id
         }
     }
 
-    saved_state = experiment_graph.get_state(config)
+    saved_state = request.app.state.experiment_graph.get_state(config)
 
     if not saved_state.values:
         raise HTTPException(
