@@ -9,6 +9,7 @@ from fastapi.encoders import jsonable_encoder
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.types import Command
 
+from app.api.v1.experiments import router as experiments_v1_router
 from app.config import settings
 from app.database import create_connection_pool
 from app.ml.engine import run_baseline_experiment
@@ -51,6 +52,8 @@ app = FastAPI(
     version=settings.app_version,
     lifespan=lifespan,
 )
+
+app.include_router(experiments_v1_router, prefix="/api/v1")
 
 
 def make_json_safe(value):

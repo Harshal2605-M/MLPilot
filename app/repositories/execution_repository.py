@@ -2,7 +2,7 @@
 import math
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.models.model_run import ModelRun
@@ -44,6 +44,10 @@ def list_runs_by_experiment(
     experiment_id: UUID,
     limit: int = 50,
     offset: int = 0,
+    status: str | None = None,
+    run_type: str | None = None,
+    training_scope: str | None = None,
+    model_key: str | None = None,
 ) -> list[ModelRun]:
     """Retrieve model runs belonging to an experiment."""
 
@@ -53,15 +57,85 @@ def list_runs_by_experiment(
     if offset < 0:
         raise ValueError("Offset cannot be negative.")
 
+    statement = select(ModelRun).where(ModelRun.experiment_id == experiment_id)
+    statement = _apply_run_filters(
+        statement, status, run_type, training_scope, model_key
+    )
     statement = (
-        select(ModelRun)
-        .where(ModelRun.experiment_id == experiment_id)
-        .order_by(ModelRun.created_at.desc())
+        statement.order_by(ModelRun.created_at.desc())
         .limit(limit)
         .offset(offset)
     )
 
     return list(db.scalars(statement).all())
+
+
+def count_runs_by_experiment(
+    db: Session,
+    experiment_id: UUID,
+    status: str | None = None,
+    run_type: str | None = None,
+    training_scope: str | None = None,
+    model_key: str | None = None,
+) -> int:
+    statement = select(func.count()).select_from(ModelRun).where(
+        ModelRun.experiment_id == experiment_id
+    )
+    statement = _apply_run_filters(
+        statement, status, run_type, training_scope, model_key
+    )
+    return db.scalar(statement) or 0
+
+
+def list_candidate_runs(db: Session, experiment_id: UUID) -> list[ModelRun]:
+    """Return candidate evaluation runs, excluding final retraining runs."""
+    statement = (
+        select(ModelRun)
+        .where(ModelRun.experiment_id == experiment_id)
+        .where(ModelRun.run_type == "candidate")
+        .order_by(ModelRun.created_at.asc())
+    )
+    return list(db.scalars(statement).all())
+
+
+def summarize_runs_by_experiment(
+    db: Session, experiment_id: UUID
+) -> list[tuple[str, str, int]]:
+    statement = (
+        select(ModelRun.run_type, ModelRun.status, func.count())
+        .where(ModelRun.experiment_id == experiment_id)
+        .group_by(ModelRun.run_type, ModelRun.status)
+    )
+    return [(run_type, status, count) for run_type, status, count in db.execute(statement)]
+
+
+def get_latest_final_run(
+    db: Session, experiment_id: UUID
+) -> ModelRun | None:
+    statement = (
+        select(ModelRun)
+        .where(ModelRun.experiment_id == experiment_id)
+        .where(
+            ModelRun.run_type.in_(
+                ["final", "final_training", "final_retraining", "retraining"]
+            )
+        )
+        .order_by(ModelRun.created_at.desc())
+        .limit(1)
+    )
+    return db.scalar(statement)
+
+
+def _apply_run_filters(statement, status, run_type, training_scope, model_key):
+    for column, value in (
+        (ModelRun.status, status),
+        (ModelRun.run_type, run_type),
+        (ModelRun.training_scope, training_scope),
+        (ModelRun.model_key, model_key),
+    ):
+        if value is not None:
+            statement = statement.where(column == value)
+    return statement
 
 
 def update_run_status(
@@ -161,4 +235,16 @@ def get_metrics_by_run(
         )
     )
 
+    return list(db.scalars(statement).all())
+
+
+def get_metrics_by_runs(db: Session, run_ids: list[UUID]) -> list[RunMetric]:
+    """Retrieve metrics for multiple runs with one query."""
+    if not run_ids:
+        return []
+    statement = (
+        select(RunMetric)
+        .where(RunMetric.run_id.in_(run_ids))
+        .order_by(RunMetric.run_id, RunMetric.metric_scope, RunMetric.metric_name)
+    )
     return list(db.scalars(statement).all())

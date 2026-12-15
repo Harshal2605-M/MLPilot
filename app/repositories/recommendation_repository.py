@@ -1,12 +1,13 @@
 
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.models.model_recommendation import ModelRecommendation
 from app.models.recommendation_candidate import RecommendationCandidate
 from app.models.model_selection import ModelSelection
+from app.models.model_artifact import ModelArtifact
 
 
 # ---------------------------------------------------------
@@ -63,6 +64,13 @@ def list_recommendations_by_experiment(
     )
 
     return list(db.scalars(statement).all())
+
+
+def count_recommendations_by_experiment(db: Session, experiment_id: UUID) -> int:
+    statement = select(func.count()).select_from(ModelRecommendation).where(
+        ModelRecommendation.experiment_id == experiment_id
+    )
+    return db.scalar(statement) or 0
 
 
 # ---------------------------------------------------------
@@ -191,4 +199,20 @@ def list_selections_by_experiment(
         .offset(offset)
     )
 
+    return list(db.scalars(statement).all())
+
+
+def count_selections_by_experiment(db: Session, experiment_id: UUID) -> int:
+    statement = select(func.count()).select_from(ModelSelection).where(
+        ModelSelection.experiment_id == experiment_id
+    )
+    return db.scalar(statement) or 0
+
+
+def list_artifacts_by_experiment(db: Session, experiment_id: UUID) -> list[ModelArtifact]:
+    statement = (
+        select(ModelArtifact)
+        .where(ModelArtifact.experiment_id == experiment_id)
+        .order_by(ModelArtifact.created_at.desc())
+    )
     return list(db.scalars(statement).all())

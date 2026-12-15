@@ -4,6 +4,7 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 
 from app.repositories import recommendation_repository
+from app.repositories import execution_repository
 
 
 def create_recommendation(
@@ -69,6 +70,19 @@ def get_recommendation(
     )
 
 
+def get_recommendation_details(db: Session, recommendation_id: UUID):
+    recommendation = get_recommendation(db, recommendation_id)
+    if recommendation is None:
+        return None
+    candidates = get_recommendation_candidates(db, recommendation_id)
+    recommended_model = (
+        execution_repository.get_run_by_id(db, recommendation.recommended_run_id)
+        if recommendation.recommended_run_id is not None
+        else None
+    )
+    return recommendation, recommended_model, candidates
+
+
 def list_experiment_recommendations(
     db: Session,
     experiment_id: UUID,
@@ -85,6 +99,12 @@ def list_experiment_recommendations(
             limit=limit,
             offset=offset,
         )
+    )
+
+
+def count_experiment_recommendations(db: Session, experiment_id: UUID):
+    return recommendation_repository.count_recommendations_by_experiment(
+        db, experiment_id
     )
 
 
@@ -122,7 +142,13 @@ def select_model(
             "recommendation_id"
         )
 
+        experiment_id = selection_data["experiment_id"]
         selected_run_id = selection_data["selected_run_id"]
+        selected_run = execution_repository.get_run_by_id(db, selected_run_id)
+        if selected_run is None:
+            raise ValueError("Selected run does not exist.")
+        if selected_run.experiment_id != experiment_id:
+            raise ValueError("Selected run does not belong to the experiment.")
 
         if recommendation_id is not None:
             recommendation = (
@@ -136,6 +162,10 @@ def select_model(
             if recommendation is None:
                 raise ValueError(
                     "Recommendation does not exist."
+                )
+            if recommendation.experiment_id != experiment_id:
+                raise ValueError(
+                    "Recommendation does not belong to the experiment."
                 )
 
             candidates = (
@@ -200,4 +230,10 @@ def list_model_selections(
             limit=limit,
             offset=offset,
         )
+    )
+
+
+def count_model_selections(db: Session, experiment_id: UUID):
+    return recommendation_repository.count_selections_by_experiment(
+        db, experiment_id
     )
