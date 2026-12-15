@@ -467,6 +467,10 @@ def advisor_node(state: ExperimentState) -> dict:
         return {
             "advisor_status": recommendation.status,
             "recommendation_id": str(recommendation.recommendation_id),
+            "recommended_run_id": (
+                str(recommendation.recommended_run_id)
+                if recommendation.recommended_run_id else None
+            ),
             "advisor_error": recommendation.error_message,
         }
     except NoEligibleAdvisorCandidates:
@@ -475,8 +479,76 @@ def advisor_node(state: ExperimentState) -> dict:
         return {
             "advisor_status": "failed",
             "recommendation_id": None,
+            "recommended_run_id": None,
             "advisor_error": f"Advisor evidence or persistence failed ({type(exc).__name__}).",
         }
+
+
+def selection_available(state: ExperimentState) -> bool:
+    ranking = (state.get("experiment_results") or {}).get("ranking") or {}
+    return bool(ranking.get("ranking"))
+
+
+def selection_unavailable_node(state: ExperimentState) -> dict:
+    return {"selection_status": "selection_unavailable"}
+
+
+def selection_waiting_node(state: ExperimentState) -> dict:
+    return {"selection_status": "waiting_for_selection"}
+
+
+def await_model_selection_node(state: ExperimentState) -> dict:
+    """Pause for the human choice after Advisor completion or failure."""
+    ranking = (state.get("experiment_results") or {}).get("ranking") or {}
+    candidates = ranking.get("ranking") or []
+    if not candidates:
+        return {"selection_status": "selection_unavailable"}
+    payload = {
+        "experiment_id": state.get("experiment_id"),
+        "recommendation_id": (
+            state.get("recommendation_id")
+            if state.get("advisor_status") == "completed" else None
+        ),
+        "recommended_run_id": (
+            state.get("recommended_run_id")
+            if state.get("advisor_status") == "completed" else None
+        ),
+        "advisor_status": state.get("advisor_status"),
+        "candidates": [
+            {
+                "run_id": item.get("run_id"),
+                "model_key": item.get("model_key"),
+                "model_name": item.get("model_name"),
+                "rank_position": item.get("rank_position", item.get("rank")),
+                "primary_metric_name": item.get("primary_metric_name"),
+                "primary_metric": item.get("primary_metric"),
+                "secondary_metric_name": item.get("secondary_metric_name"),
+                "secondary_metric": item.get("secondary_metric"),
+                "evaluation_evidence": item.get("evaluation_evidence", []),
+            }
+            for item in candidates[:3]
+        ],
+        "available_decisions": ["accept_recommendation", "select_candidate"],
+    }
+    decision = interrupt(payload)
+    if not isinstance(decision, dict) or not decision.get("selection_id"):
+        return {"selection_status": "selection_failed"}
+    return {
+        "selection_status": "selected",
+        "selection_id": str(decision["selection_id"]),
+        "selected_run_id": str(decision["selected_run_id"]),
+        "recommendation_id": (
+            str(decision["recommendation_id"])
+            if decision.get("recommendation_id") else None
+        ),
+        "selection_decision": decision["decision_type"],
+        "selected_model_key": decision.get("model_key"),
+        "selected_model_name": decision.get("model_name"),
+        "selected_model_config": decision.get("model_config"),
+        "selected_preprocessing_config": decision.get("preprocessing_config"),
+        "selected_plan_id": decision.get("plan_id"),
+        "selected_plan_version": decision.get("plan_version"),
+    }
 
 
 def build_experiment_summary(result: dict) -> dict:

@@ -56,10 +56,14 @@ class RecommendationDetailResponse(RecommendationHistoryItem):
 
 
 class SelectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     selected_run_id: UUID
     recommendation_id: UUID | None = None
     selection_source: Literal["user", "manual"]
     selection_note: str | None = Field(default=None, max_length=2000)
+    idempotency_key: UUID
+    revision: bool = False
 
 
 class SelectionItem(BaseModel):
@@ -71,6 +75,8 @@ class SelectionItem(BaseModel):
     selected_run_id: UUID
     selection_source: str
     selection_note: str | None
+    decision_type: str | None = None
+    revision_of_selection_id: UUID | None = None
     selected_at: datetime
     is_current: bool
 

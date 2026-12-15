@@ -312,6 +312,9 @@ async def submit_experiment_decision(
 
         # 3. Check whether the workflow paused for another approval.
         awaiting_approval = bool(result.get("__interrupt__"))
+        awaiting_selection = "await_model_selection" in tuple(
+            getattr(request.app.state.experiment_graph.get_state(config), "next", ()) or ()
+        )
 
         current_plan = result.get("current_plan")
         approval_status = result.get("approval_status")
@@ -321,6 +324,10 @@ async def submit_experiment_decision(
         if awaiting_approval:
             response_status = "awaiting_approval"
             message = "A new plan version is ready for approval."
+
+        elif awaiting_selection:
+            response_status = "waiting_for_selection"
+            message = "Model candidates are ready for human selection."
 
         elif approval_status == "approved":
             if execution_status == "failed":
@@ -356,6 +363,11 @@ async def submit_experiment_decision(
             "ranking_status": result.get("ranking_status"),
             "advisor_status": result.get("advisor_status"),
             "recommendation_id": result.get("recommendation_id"),
+            "selection_status": result.get("selection_status") or (
+                "waiting_for_selection" if awaiting_selection else None
+            ),
+            "selection_id": result.get("selection_id"),
+            "selected_run_id": result.get("selected_run_id"),
             "message": message,
         }
 
@@ -401,6 +413,13 @@ async def get_experiment_status(
         "ranking_status": state.get("ranking_status"),
         "advisor_status": state.get("advisor_status"),
         "recommendation_id": state.get("recommendation_id"),
+        "selection_status": state.get("selection_status") or (
+            "waiting_for_selection"
+            if "await_model_selection" in (saved_state.next or ())
+            else None
+        ),
+        "selection_id": state.get("selection_id"),
+        "selected_run_id": state.get("selected_run_id"),
         "plan_version": state.get("plan_version"),
         "current_plan": (
             current_plan.model_dump()
@@ -482,6 +501,11 @@ async def get_experiment_results(
             "execution_status": state.get("execution_status"),
             "ranking_status": state.get("ranking_status"),
             "advisor_status": state.get("advisor_status"),
+            "selection_status": state.get("selection_status") or (
+                "waiting_for_selection"
+                if "await_model_selection" in (saved_state.next or ())
+                else None
+            ),
             "recommendation_id": state.get("recommendation_id"),
             "experiment_results": state.get("experiment_results"),
         })

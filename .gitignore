@@ -18,6 +18,9 @@ __pycache__/
 data/
 artifacts/
 models/
+!app/models/
+app/models/*
+!app/models/model_selection.py
 
 # Editor and operating system files
 .vscode/

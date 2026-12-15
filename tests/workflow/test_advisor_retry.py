@@ -5,11 +5,42 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 
 from app.api.v1 import experiments
 from app.db.session import get_db
-from app.workflow.graph import build_experiment_graph
+from app.workflow.nodes import (
+    advisor_node,
+    await_model_selection_node,
+    selection_available,
+    selection_unavailable_node,
+    selection_waiting_node,
+)
+from app.workflow.state import ExperimentState
+
+
+@pytest.fixture(autouse=True)
+def no_persisted_selection(monkeypatch):
+    monkeypatch.setattr(experiments.recommendation_service, "get_current_model_selection", lambda *_: None)
+
+
+def build_advisor_stage_graph():
+    builder = StateGraph(ExperimentState)
+    builder.add_node("advisor", advisor_node)
+    builder.add_node("selection_waiting", selection_waiting_node)
+    builder.add_node("await_model_selection", await_model_selection_node)
+    builder.add_node("selection_unavailable", selection_unavailable_node)
+    builder.add_edge(START, "advisor")
+    builder.add_conditional_edges(
+        "advisor",
+        lambda state: "selection_waiting" if selection_available(state) else "selection_unavailable",
+        {"selection_waiting": "selection_waiting", "selection_unavailable": "selection_unavailable"},
+    )
+    builder.add_edge("selection_waiting", "await_model_selection")
+    builder.add_edge("await_model_selection", END)
+    builder.add_edge("selection_unavailable", END)
+    return builder.compile(checkpointer=MemorySaver())
 
 
 def test_retry_route_directs_checkpoint_to_advisor_without_execution(monkeypatch):
@@ -98,6 +129,7 @@ def test_graph_advisor_stage_keeps_execution_and_ranking_status_independent(
         return SimpleNamespace(
             status=record_status,
             recommendation_id=uuid4(),
+            recommended_run_id=uuid4() if record_status == "completed" else None,
             error_message="Advisor failed (TimeoutError)." if record_status == "failed" else None,
         )
 
@@ -107,7 +139,7 @@ def test_graph_advisor_stage_keeps_execution_and_ranking_status_independent(
 
     monkeypatch.setattr("app.workflow.nodes.advise_from_workflow_state", advise)
     monkeypatch.setattr("app.workflow.nodes.run_baseline_experiment", training_must_not_run)
-    graph = build_experiment_graph(checkpointer=MemorySaver())
+    graph = build_advisor_stage_graph()
     config = {"configurable": {"thread_id": experiment_id}}
     state = {
         "experiment_id": experiment_id,
@@ -116,13 +148,32 @@ def test_graph_advisor_stage_keeps_execution_and_ranking_status_independent(
         "ranking_status": "completed",
         "experiment_results": {"ranking": {"ranking": [{"run_id": str(uuid4())}]}},
     }
-    graph.update_state(config, state, as_node="advisor")
-
-    result = graph.invoke(Command(update=state, goto="advisor"), config=config)
+    result = graph.invoke(state, config=config)
 
     assert result["advisor_status"] == expected_advisor_status
     assert result["execution_status"] == "completed"
     assert result["ranking_status"] == "completed"
+    pending = result.get("__interrupt__")
+    assert pending
+    prompt = pending[0].value
+    assert prompt["advisor_status"] == expected_advisor_status
+    assert len(prompt["candidates"]) == 1
+    if record_status == "failed":
+        assert prompt["recommendation_id"] is None
+    resumed = graph.invoke(Command(resume={
+        "selection_id": str(uuid4()),
+        "selected_run_id": prompt["candidates"][0]["run_id"],
+        "recommendation_id": prompt["recommendation_id"],
+        "decision_type": "selected_without_recommendation" if record_status == "failed" else "accepted_recommendation",
+        "model_key": "model",
+        "model_name": "Model",
+        "model_config": {},
+        "preprocessing_config": {},
+        "plan_id": str(uuid4()),
+        "plan_version": 1,
+    }), config=config)
+    assert resumed["selection_status"] == "selected"
+    assert calls == {"advisor": 1, "training": 0}
     assert calls == {"advisor": 1, "training": 0}
 
 
@@ -131,16 +182,16 @@ def test_graph_skips_advisor_without_ranked_candidates(monkeypatch):
         "app.workflow.nodes.advise_from_workflow_state",
         lambda _state: (_ for _ in ()).throw(AssertionError("LLM path must be skipped.")),
     )
-    graph = build_experiment_graph(checkpointer=MemorySaver())
+    graph = build_advisor_stage_graph()
     config = {"configurable": {"thread_id": str(uuid4())}}
     state = {
             "execution_status": "completed",
             "ranking_status": "completed",
             "experiment_results": {"ranking": {"ranking": []}},
     }
-    graph.update_state(config, state, as_node="advisor")
-    result = graph.invoke(Command(update=state, goto="advisor"), config=config)
+    result = graph.invoke(state, config=config)
     assert result["advisor_status"] == "skipped"
+    assert result["selection_status"] == "selection_unavailable"
 
 
 @pytest.mark.parametrize(

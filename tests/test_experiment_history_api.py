@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -425,7 +425,8 @@ def test_selection_read_and_submit(client, monkeypatch):
     selection = SimpleNamespace(
         selection_id=uuid4(), experiment_id=experiment_id, recommendation_id=None,
         selected_run_id=run_id, selection_source="user", selection_note="chosen",
-        selected_at=datetime.now(timezone.utc), is_current=True,
+        selected_at=datetime.now(UTC), is_current=True,
+        decision_type="selected_without_recommendation", revision_of_selection_id=None,
     )
     monkeypatch.setattr(
         experiment_service, "get_experiment",
@@ -439,15 +440,27 @@ def test_selection_read_and_submit(client, monkeypatch):
     assert client.get(f"/api/v1/experiments/{experiment_id}/selections").json()["total"] == 1
 
     calls = {}
-    def save_selection(db, data):
+    def save_selection(db, data, _state):
         calls.update(data)
         return selection
     monkeypatch.setattr(recommendation_service, "select_model", save_selection)
+    class FakeGraph:
+        def get_state(self, _config):
+            return SimpleNamespace(values={"experiment_id": str(experiment_id)}, next=("await_model_selection",))
+        def invoke(self, _command, config):
+            assert config["configurable"]["thread_id"] == str(experiment_id)
+            return {}
+    monkeypatch.setattr(app.state, "experiment_graph", FakeGraph(), raising=False)
+    run = SimpleNamespace(run_id=run_id, plan_id=uuid4(), model_key="model", model_name="Model",
+                          model_config={}, preprocessing_config={})
+    monkeypatch.setattr(execution_repository, "get_run_by_id", lambda *_: run)
+    monkeypatch.setattr(experiment_service, "list_experiment_plans", lambda *_: [SimpleNamespace(plan_id=run.plan_id, version=1)])
     response = client.post(
         f"/api/v1/experiments/{experiment_id}/selection",
-        json={"selected_run_id": str(run_id), "selection_source": "user", "selection_note": "chosen"},
+        json={"selected_run_id": str(run_id), "selection_source": "user", "selection_note": "chosen",
+              "idempotency_key": str(uuid4())},
     )
-    assert response.status_code == 201
+    assert response.status_code == 201, response.text
     assert calls["experiment_id"] == experiment_id
 
 
@@ -462,6 +475,36 @@ def test_cross_experiment_run_selection_rejected(monkeypatch):
             "selected_run_id": uuid4(),
             "selection_source": "user",
         })
+
+
+def test_selection_rejected_when_workflow_has_no_eligible_candidates(client, monkeypatch):
+    experiment_id = uuid4()
+    monkeypatch.setattr(
+        experiment_service, "get_experiment",
+        lambda *_: SimpleNamespace(experiment_id=experiment_id),
+    )
+
+    class Graph:
+        def get_state(self, _config):
+            return SimpleNamespace(
+                values={
+                    "experiment_id": str(experiment_id),
+                    "selection_status": "selection_unavailable",
+                },
+                next=(),
+            )
+
+    monkeypatch.setattr(app.state, "experiment_graph", Graph(), raising=False)
+    response = client.post(
+        f"/api/v1/experiments/{experiment_id}/selection",
+        json={
+            "selected_run_id": str(uuid4()),
+            "selection_source": "user",
+            "idempotency_key": str(uuid4()),
+        },
+    )
+    assert response.status_code == 409
+    assert "no eligible candidates" in response.json()["detail"]
 
 
 def test_dashboard_aggregates_persisted_data_without_exposing_artifact_path(monkeypatch):

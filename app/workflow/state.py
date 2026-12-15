@@ -54,4 +54,23 @@ class ExperimentState(TypedDict, total=False):
     # Advisor lifecycle is independent of execution and deterministic ranking.
     advisor_status: Literal["not_started", "pending", "running", "completed", "failed", "skipped"]
     recommendation_id: str | None
+    recommended_run_id: str | None
     advisor_error: str | None
+
+    # Human model selection lifecycle (separate from plan approval).
+    selection_status: Literal[
+        "not_started", "waiting_for_selection", "selected",
+        "selection_failed", "selection_unavailable",
+    ]
+    selection_id: str | None
+    selected_run_id: str | None
+    selection_decision: Literal[
+        "accepted_recommendation", "overrode_recommendation",
+        "selected_without_recommendation",
+    ] | None
+    selected_model_key: str | None
+    selected_model_name: str | None
+    selected_model_config: dict[str, Any] | None
+    selected_preprocessing_config: dict[str, Any] | None
+    selected_plan_id: str | None
+    selected_plan_version: int | None

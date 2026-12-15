@@ -1,11 +1,12 @@
 
 import hashlib
 import json
+import math
 import threading
 from datetime import UTC, datetime, timedelta
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
-from sqlalchemy import text, update
+from sqlalchemy import select, text, update
 from sqlalchemy.orm import Session
 
 from app.agent.experiment_advisor import (
@@ -15,7 +16,11 @@ from app.agent.experiment_advisor import (
 )
 from app.config import settings
 from app.db.session import SessionLocal
+from app.ml.ranking import METRIC_MAPPING
+from app.models.experiment import Experiment
+from app.models.experiment_plan import ExperimentPlan
 from app.models.model_recommendation import ModelRecommendation
+from app.models.run_metric import RunMetric
 from app.repositories import execution_repository, recommendation_repository
 from app.schemas.advisor_input import AdvisorEvidenceInput
 from app.services.advisor_evidence_service import (
@@ -407,32 +412,157 @@ def get_recommendation_candidates(
     )
 
 
+def _eligible_persisted_candidate_ids(
+    db: Session,
+    experiment_id: UUID,
+    plan: ExperimentPlan,
+    ranked_candidates: list[dict],
+) -> set[UUID]:
+    """Verify the completed checkpoint ranking against persisted run evidence."""
+    configured_metric = plan.plan_data.get("primary_metric")
+    primary_name = (
+        METRIC_MAPPING.get(configured_metric)
+        if isinstance(configured_metric, str) else None
+    )
+    if primary_name is None:
+        raise ValueError("Approved plan has no supported primary metric.")
+    rows = ranked_candidates[:3]
+    run_ids = [UUID(str(row["run_id"])) for row in rows]
+    if len(run_ids) != len(set(run_ids)):
+        raise ValueError("Checkpoint ranking contains duplicate run IDs.")
+    runs = [execution_repository.get_run_by_id(db, run_id) for run_id in run_ids]
+    metrics = execution_repository.get_metrics_by_runs(db, run_ids)
+    metrics_by_run: dict[UUID, list[RunMetric]] = {}
+    for metric in metrics:
+        metrics_by_run.setdefault(metric.run_id, []).append(metric)
+    eligible: set[UUID] = set()
+    for ranked, run in zip(rows, runs, strict=True):
+        if (
+            run is None
+            or run.experiment_id != experiment_id
+            or run.plan_id != plan.plan_id
+            or run.run_type != "candidate"
+            or run.status != "completed"
+            or ranked.get("primary_metric_name") != primary_name
+        ):
+            continue
+        primary = next((
+            metric for metric in metrics_by_run.get(run.run_id, [])
+            if metric.metric_name == primary_name and metric.metric_scope == "test"
+        ), None)
+        value = ranked.get("primary_metric")
+        if (
+            primary is not None
+            and isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+            and math.isclose(primary.metric_value, float(value), rel_tol=1e-12, abs_tol=1e-12)
+        ):
+            eligible.add(run.run_id)
+    return eligible
+
+
 def select_model(
     db: Session,
     selection_data: dict,
+    checkpoint_state: dict | None = None,
 ):
-    """
-    Save the user's model selection.
-
-    If a recommendation is supplied, the selected run
-    must belong to that recommendation's candidates.
-
-    Previous current selection is deactivated in the
-    same transaction.
-    """
-
+    """Validate and persist a human selection atomically and idempotently."""
     try:
-        recommendation_id = selection_data.get(
-            "recommendation_id"
-        )
-
         experiment_id = selection_data["experiment_id"]
         selected_run_id = selection_data["selected_run_id"]
+        initial_run = execution_repository.get_run_by_id(db, selected_run_id)
+        if initial_run is None:
+            raise LookupError("Selected run does not exist.")
+        if initial_run.experiment_id != experiment_id:
+            raise ValueError("Selected run does not belong to the experiment.")
+        key = selection_data["idempotency_key"]
+        if checkpoint_state is None:
+            raise ValueError("Workflow checkpoint is required for model selection.")
+        experiment = db.scalar(
+            select(Experiment)
+            .where(Experiment.experiment_id == experiment_id)
+            .with_for_update()
+        )
+        if experiment is None:
+            raise LookupError("Experiment not found.")
+
+        existing = recommendation_repository.get_selection_by_idempotency_key(
+            db, experiment_id, key
+        )
+        if existing is not None:
+            same = (
+                existing.selected_run_id == selected_run_id
+                and existing.recommendation_id == selection_data.get("recommendation_id")
+                and existing.selection_source == selection_data["selection_source"]
+                and existing.selection_note == selection_data.get("selection_note")
+                and bool(existing.revision_of_selection_id) == bool(selection_data.get("revision"))
+            )
+            if not same:
+                raise PermissionError("Idempotency key was already used for a different selection.")
+            return existing
+
         selected_run = execution_repository.get_run_by_id(db, selected_run_id)
         if selected_run is None:
-            raise ValueError("Selected run does not exist.")
+            raise LookupError("Selected run does not exist.")
         if selected_run.experiment_id != experiment_id:
             raise ValueError("Selected run does not belong to the experiment.")
+
+        if checkpoint_state is None and experiment.approval_status != "approved":
+            raise ValueError("Approved workflow checkpoint is required for selection.")
+        if checkpoint_state and (
+            checkpoint_state.get("approval_status") != "approved"
+            or checkpoint_state.get("execution_status") != "completed"
+            or checkpoint_state.get("ranking_status") != "completed"
+        ):
+            raise ValueError("Workflow is not ready for human model selection.")
+        plan = db.scalar(select(ExperimentPlan).where(
+            ExperimentPlan.experiment_id == experiment_id,
+            ExperimentPlan.version == experiment.current_plan_version,
+        ))
+        if plan is None or selected_run.plan_id != plan.plan_id:
+            raise ValueError("Selected run does not belong to the approved plan.")
+        if checkpoint_state:
+            if str(checkpoint_state.get("experiment_id")) != str(experiment_id):
+                raise ValueError("Workflow checkpoint does not match the experiment.")
+            if str(checkpoint_state.get("current_plan_id")) != str(plan.plan_id):
+                raise ValueError("Workflow checkpoint plan does not match the approved plan.")
+            checkpoint_plan = checkpoint_state.get("current_plan")
+            if checkpoint_plan is not None:
+                checkpoint_data = (
+                    checkpoint_plan.model_dump()
+                    if hasattr(checkpoint_plan, "model_dump") else dict(checkpoint_plan)
+                )
+                persisted_data = dict(plan.plan_data)
+                persisted_data.pop("schema_version", None)
+                if checkpoint_data != persisted_data:
+                    raise ValueError("Workflow checkpoint plan differs from the immutable approved plan.")
+        if selected_run.run_type != "candidate" or selected_run.status != "completed":
+            raise ValueError("Selected run is not a successful candidate run.")
+
+        try:
+            ranking = (checkpoint_state.get("experiment_results") or {}).get("ranking") or {}
+            ranked_candidates = ranking.get("ranking")
+            if not isinstance(ranked_candidates, list) or not ranked_candidates:
+                raise ValueError("Checkpoint contains no eligible ranked candidates.")
+            eligible_ids = _eligible_persisted_candidate_ids(
+                db, experiment_id, plan, ranked_candidates
+            )
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ValueError("Approved plan ranking evidence is invalid.") from exc
+        if selected_run_id not in eligible_ids:
+            raise ValueError("Selected run is not an eligible ranked candidate.")
+
+        recommendation_id = selection_data.get("recommendation_id")
+        recommendation = None
+        decision_type = "selected_without_recommendation"
+        if checkpoint_state:
+            checkpoint_recommendation_id = checkpoint_state.get("recommendation_id")
+            if checkpoint_state.get("advisor_status") == "completed":
+                if not recommendation_id or str(recommendation_id) != str(checkpoint_recommendation_id):
+                    raise ValueError("Completed Advisor recommendation ID is required.")
+            elif recommendation_id is not None:
+                raise ValueError("Recommendation cannot be supplied when Advisor did not complete.")
 
         if recommendation_id is not None:
             recommendation = (
@@ -451,6 +581,23 @@ def select_model(
                 raise ValueError(
                     "Recommendation does not belong to the experiment."
                 )
+            if recommendation.plan_id != plan.plan_id or recommendation.status != "completed":
+                raise ValueError("Recommendation is not completed for the approved plan.")
+            snapshot = recommendation.input_snapshot or {}
+            if str(snapshot.get("plan_id")) != str(plan.plan_id):
+                raise ValueError("Recommendation evidence does not match the approved plan.")
+            if (
+                snapshot.get("prompt_version") != recommendation.prompt_version
+                or snapshot.get("output_schema_version") != recommendation.output_schema_version
+            ):
+                raise ValueError("Recommendation evidence version does not match its record.")
+            evidence_rows = snapshot.get("candidates")
+            if not isinstance(evidence_rows, list):
+                raise ValueError("Recommendation evidence snapshot is incomplete.")
+            try:
+                evidence_by_run = {UUID(str(row["run_id"])): row for row in evidence_rows}
+            except (TypeError, KeyError, ValueError):
+                raise ValueError("Recommendation evidence snapshot is incomplete.") from None
 
             candidates = (
                 recommendation_repository
@@ -464,12 +611,43 @@ def select_model(
                 candidate.run_id
                 for candidate in candidates
             }
+            if not candidate_run_ids or not candidate_run_ids.issubset(eligible_ids):
+                raise ValueError("Recommendation candidate evidence is not eligible.")
+            candidate_snapshots = {candidate.run_id: candidate.metric_snapshot for candidate in candidates}
+            if (
+                not snapshot.get("evidence_hash")
+                or set(evidence_by_run) != candidate_run_ids
+                or any(evidence_by_run[run_id] != candidate_snapshots[run_id] for run_id in candidate_run_ids)
+            ):
+                raise ValueError("Recommendation evidence does not match its persisted candidates.")
 
             if selected_run_id not in candidate_run_ids:
                 raise ValueError(
                     "Selected run must belong to the "
                     "specified recommendation."
                 )
+
+            if recommendation.recommended_run_id is None:
+                raise ValueError("Completed recommendation has no recommended candidate.")
+            if recommendation.recommended_run_id not in candidate_run_ids:
+                raise ValueError("Recommended run is outside the recommendation candidate set.")
+            decision_type = (
+                "accepted_recommendation"
+                if selected_run_id == recommendation.recommended_run_id
+                else "overrode_recommendation"
+            )
+
+        current = recommendation_repository.get_current_selection(db, experiment_id)
+        if current is not None and not selection_data.get("revision"):
+            raise RuntimeError("A current selection exists; set revision=true to change it.")
+        if current is None and selection_data.get("revision"):
+            raise ValueError("Cannot revise when no current selection exists.")
+        if execution_repository.get_latest_final_run(db, experiment_id) is not None:
+            raise RuntimeError("Selection is locked because final retraining has started.")
+
+        selection_data.pop("revision", None)
+        selection_data["decision_type"] = decision_type
+        selection_data["revision_of_selection_id"] = current.selection_id if current else None
 
         selection = recommendation_repository.create_selection(
             db,
@@ -521,3 +699,54 @@ def count_model_selections(db: Session, experiment_id: UUID):
     return recommendation_repository.count_selections_by_experiment(
         db, experiment_id
     )
+
+
+def get_selection_handoff(db: Session, experiment_id: UUID) -> dict | None:
+    """Return trusted persisted inputs for M5.10; never retrains or serializes."""
+    selection = recommendation_repository.get_current_selection(db, experiment_id)
+    if selection is None:
+        return None
+    experiment = db.get(Experiment, experiment_id)
+    run = execution_repository.get_run_by_id(db, selection.selected_run_id)
+    if experiment is None or run is None or run.experiment_id != experiment_id:
+        raise ValueError("Persisted selection ownership is invalid.")
+    plan = db.get(ExperimentPlan, run.plan_id)
+    if (
+        plan is None or plan.experiment_id != experiment_id
+        or plan.version != experiment.current_plan_version
+        or run.run_type != "candidate" or run.status != "completed"
+    ):
+        raise ValueError("Persisted selection is not associated with the approved plan.")
+    if run.model_name not in plan.plan_data.get("candidate_models", []):
+        raise ValueError("Selected model is outside the approved plan candidates.")
+    try:
+        configured_metric = plan.plan_data.get("primary_metric")
+        primary_name = (
+            METRIC_MAPPING.get(configured_metric)
+            if isinstance(configured_metric, str) else None
+        )
+        metrics = execution_repository.get_metrics_by_run(db, run.run_id)
+        if primary_name is None or not any(
+            metric.metric_name == primary_name
+            and metric.metric_scope == "test"
+            and math.isfinite(metric.metric_value)
+            for metric in metrics
+        ):
+            raise ValueError("Selected run lacks valid persisted primary test metrics.")
+    except (KeyError, TypeError) as exc:
+        raise ValueError("Approved plan ranking evidence is invalid.") from exc
+    return {
+        "experiment_id": experiment_id,
+        "selection_id": selection.selection_id,
+        "selected_run_id": run.run_id,
+        "model_key": run.model_key,
+        "model_name": run.model_name,
+        "model_config": run.model_config,
+        "preprocessing_config": run.preprocessing_config,
+        "task_type": experiment.task_type,
+        "target_column": experiment.target_column,
+        "dataset_reference": experiment.dataset_reference,
+        "dataset_hash": experiment.dataset_hash,
+        "plan_id": plan.plan_id,
+        "plan_version": plan.version,
+    }

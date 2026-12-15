@@ -193,6 +193,16 @@ def create_selection(
     return selection
 
 
+def get_selection_by_idempotency_key(
+    db: Session, experiment_id: UUID, idempotency_key: UUID
+) -> ModelSelection | None:
+    statement = select(ModelSelection).where(
+        ModelSelection.experiment_id == experiment_id,
+        ModelSelection.idempotency_key == idempotency_key,
+    )
+    return db.scalar(statement)
+
+
 def get_current_selection(
     db: Session,
     experiment_id: UUID,

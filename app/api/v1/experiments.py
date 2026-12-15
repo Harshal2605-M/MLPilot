@@ -1,12 +1,14 @@
+import logging
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from langgraph.types import Command
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
+from app.repositories import execution_repository, recommendation_repository
 from app.schemas.execution_history import ModelRunHistoryResponse
 from app.schemas.experiment_dashboard import ExperimentDashboardResponse
 from app.schemas.experiment_history import (
@@ -29,6 +31,7 @@ from app.services import (
 )
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 def require_experiment(db: Session, experiment_id: UUID):
@@ -219,19 +222,130 @@ def get_selection_history(
 def submit_model_selection(
     experiment_id: UUID,
     selection: SelectionRequest,
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
 ):
     require_experiment(db, experiment_id)
     selection_data = selection.model_dump()
     selection_data["experiment_id"] = experiment_id
+    graph = request.app.state.experiment_graph
+    config = {"configurable": {"thread_id": str(experiment_id)}}
     try:
-        return recommendation_service.select_model(db, selection_data)
+        saved_state = graph.get_state(config)
+    except Exception as exc:
+        logger.exception("Unable to read workflow checkpoint for model selection")
+        raise HTTPException(
+            status_code=503,
+            detail="Workflow checkpoint is temporarily unavailable; selection was not saved.",
+        ) from exc
+    try:
+        if not saved_state.values:
+            raise HTTPException(status_code=404, detail="Workflow checkpoint not found.")
+        state = saved_state.values
+        if str(state.get("experiment_id")) != str(experiment_id):
+            raise HTTPException(status_code=404, detail="Workflow checkpoint does not match the experiment.")
+        if state.get("selection_status") == "selection_unavailable":
+            raise HTTPException(
+                status_code=409,
+                detail="Model selection is unavailable because no eligible candidates were ranked.",
+            )
+        if "await_model_selection" not in (saved_state.next or ()):
+            prior = recommendation_repository.get_selection_by_idempotency_key(
+                db, experiment_id, selection.idempotency_key
+            )
+            is_revision = selection.revision and state.get("selection_status") == "selected"
+            if prior is None and not is_revision:
+                raise HTTPException(status_code=409, detail="Workflow is not waiting for model selection.")
+        selection_row = recommendation_service.select_model(db, selection_data, state)
+        if (
+            state.get("selection_status") == "selected"
+            and str(state.get("selection_id")) == str(selection_row.selection_id)
+        ):
+            return selection_row
+        if (
+            "await_model_selection" not in (saved_state.next or ())
+            and not selection_row.is_current
+        ):
+            return selection_row
+        if selection.revision and state.get("selection_status") == "selected":
+            run = execution_repository.get_run_by_id(db, selection_row.selected_run_id)
+            if run is None:
+                raise HTTPException(status_code=409, detail="Persisted selected run is unavailable.")
+            plan = next(
+                item for item in experiment_service.list_experiment_plans(db, experiment_id)
+                if item.plan_id == run.plan_id
+            )
+            try:
+                graph.update_state(config, {
+                "selection_status": "selected",
+                "selection_id": str(selection_row.selection_id),
+                "selected_run_id": str(run.run_id),
+                "recommendation_id": str(selection_row.recommendation_id) if selection_row.recommendation_id else None,
+                "selection_decision": selection_row.decision_type,
+                "selected_model_key": run.model_key,
+                "selected_model_name": run.model_name,
+                "selected_model_config": run.model_config,
+                "selected_preprocessing_config": run.preprocessing_config,
+                "selected_plan_id": str(plan.plan_id),
+                "selected_plan_version": plan.version,
+                })
+            except Exception as exc:
+                logger.exception("Human selection revision checkpoint update failed")
+                raise HTTPException(
+                    status_code=503,
+                    detail="Selection was persisted but checkpoint update failed; retry with the same idempotency key.",
+                ) from exc
+            return selection_row
+        if "await_model_selection" not in (saved_state.next or ()):
+            raise HTTPException(status_code=409, detail="Workflow is not waiting for model selection.")
+        run = execution_repository.get_run_by_id(db, selection_row.selected_run_id)
+        if run is None:
+            raise HTTPException(status_code=409, detail="Persisted selected run is unavailable.")
+        plan = next(
+            item for item in experiment_service.list_experiment_plans(db, experiment_id)
+            if item.plan_id == run.plan_id
+        )
+        resume_value = {
+            "selection_id": str(selection_row.selection_id),
+            "selected_run_id": str(run.run_id),
+            "recommendation_id": str(selection_row.recommendation_id) if selection_row.recommendation_id else None,
+            "decision_type": selection_row.decision_type,
+            "model_key": run.model_key,
+            "model_name": run.model_name,
+            "model_config": run.model_config,
+            "preprocessing_config": run.preprocessing_config,
+            "plan_id": str(plan.plan_id),
+            "plan_version": plan.version,
+        }
+        try:
+            graph.invoke(Command(resume=resume_value), config=config)
+        except Exception as exc:
+            logger.exception("Human selection checkpoint resume failed")
+            raise HTTPException(
+                status_code=503,
+                detail="Selection was persisted but workflow resume failed; retry with the same idempotency key.",
+            ) from exc
+        return selection_row
+    except HTTPException:
+        raise
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except IntegrityError as exc:
         raise HTTPException(
             status_code=409,
             detail="A selection state conflict occurred. Refresh and retry.",
+        ) from exc
+    except SQLAlchemyError as exc:
+        logger.exception("Human selection persistence failed")
+        raise HTTPException(
+            status_code=503,
+            detail="Selection persistence failed; retry the request.",
         ) from exc
 
 
@@ -265,6 +379,8 @@ def retry_experiment_advisor(
     state = saved_state.values
     if str(state.get("experiment_id")) != str(experiment_id):
         raise HTTPException(status_code=404, detail="Workflow checkpoint does not match the experiment.")
+    if state.get("selection_status") == "selected" or recommendation_service.get_current_model_selection(db, experiment_id):
+        raise HTTPException(status_code=409, detail="Advisor retry is locked after human model selection.")
     ranking = (state.get("experiment_results") or {}).get("ranking") or {}
     if state.get("approval_status") != "approved":
         raise HTTPException(status_code=409, detail="Experiment plan is not approved.")
