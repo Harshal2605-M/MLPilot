@@ -551,6 +551,34 @@ def await_model_selection_node(state: ExperimentState) -> dict:
     }
 
 
+def final_training_node(state: ExperimentState) -> dict:
+    """Orchestrate full-data retraining from the persisted human choice."""
+    if state.get("selection_status") != "selected" or not state.get("selection_id"):
+        return {
+            "artifact_status": "failed",
+            "artifact_error": "A persisted human selection is required for final training.",
+        }
+    from app.services.artifact_service import generate_final_artifact
+
+    try:
+        artifact = generate_final_artifact(UUID(str(state["experiment_id"])))
+        return {
+            "artifact_status": "verified",
+            "artifact_id": str(artifact.artifact_id),
+            "final_run_id": str(artifact.final_run_id),
+            "artifact_error": None,
+        }
+    except Exception as exc:
+        logger.exception(
+            "Final artifact generation failed for experiment %s",
+            state.get("experiment_id"),
+        )
+        return {
+            "artifact_status": "failed",
+            "artifact_error": f"Final artifact generation failed ({type(exc).__name__}).",
+        }
+
+
 def build_experiment_summary(result: dict) -> dict:
     """Convert M2 output into a JSON-safe experiment summary."""
 

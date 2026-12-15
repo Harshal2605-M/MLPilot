@@ -368,6 +368,10 @@ async def submit_experiment_decision(
             ),
             "selection_id": result.get("selection_id"),
             "selected_run_id": result.get("selected_run_id"),
+            "artifact_status": result.get("artifact_status", "not_started"),
+            "artifact_id": result.get("artifact_id"),
+            "final_run_id": result.get("final_run_id"),
+            "artifact_error": result.get("artifact_error"),
             "message": message,
         }
 
@@ -420,6 +424,10 @@ async def get_experiment_status(
         ),
         "selection_id": state.get("selection_id"),
         "selected_run_id": state.get("selected_run_id"),
+        "artifact_status": state.get("artifact_status", "not_started"),
+        "artifact_id": state.get("artifact_id"),
+        "final_run_id": state.get("final_run_id"),
+        "artifact_error": state.get("artifact_error"),
         "plan_version": state.get("plan_version"),
         "current_plan": (
             current_plan.model_dump()
@@ -507,6 +515,10 @@ async def get_experiment_results(
                 else None
             ),
             "recommendation_id": state.get("recommendation_id"),
+            "artifact_status": state.get("artifact_status", "not_started"),
+            "artifact_id": state.get("artifact_id"),
+            "final_run_id": state.get("final_run_id"),
+            "artifact_error": state.get("artifact_error"),
             "experiment_results": state.get("experiment_results"),
         })
     )

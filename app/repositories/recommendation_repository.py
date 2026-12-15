@@ -256,3 +256,31 @@ def list_artifacts_by_experiment(db: Session, experiment_id: UUID) -> list[Model
         .order_by(ModelArtifact.created_at.desc())
     )
     return list(db.scalars(statement).all())
+
+
+def get_artifact_by_id(db: Session, artifact_id: UUID) -> ModelArtifact | None:
+    return db.get(ModelArtifact, artifact_id)
+
+
+def get_artifact_by_selection(
+    db: Session, selection_id: UUID
+) -> ModelArtifact | None:
+    statement = select(ModelArtifact).where(ModelArtifact.selection_id == selection_id)
+    return db.scalar(statement)
+
+
+def get_artifact_by_experiment(
+    db: Session, experiment_id: UUID, selection_id: UUID
+) -> ModelArtifact | None:
+    statement = select(ModelArtifact).where(
+        ModelArtifact.experiment_id == experiment_id,
+        ModelArtifact.selection_id == selection_id,
+    )
+    return db.scalar(statement)
+
+
+def create_artifact(db: Session, artifact_data: dict) -> ModelArtifact:
+    artifact = ModelArtifact(**artifact_data)
+    db.add(artifact)
+    db.flush()
+    return artifact

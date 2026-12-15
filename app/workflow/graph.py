@@ -8,6 +8,7 @@ from app.workflow.nodes import (
     await_model_selection_node,
     clarification_node,
     execute_experiment_node,
+    final_training_node,
     generate_plan_node,
     initialize_experiment,
     manual_edit_node,
@@ -42,6 +43,7 @@ def build_experiment_graph(checkpointer=None):
     builder.add_node("await_model_selection", await_model_selection_node)
     builder.add_node("selection_unavailable", selection_unavailable_node)
     builder.add_node("selection_waiting", selection_waiting_node)
+    builder.add_node("final_training", final_training_node)
 
     # Define execution sequence
     builder.add_edge(START, "initialize")
@@ -96,7 +98,8 @@ def build_experiment_graph(checkpointer=None):
         {"selection_waiting": "selection_waiting", "selection_unavailable": "selection_unavailable"},
     )
     builder.add_edge("selection_waiting", "await_model_selection")
-    builder.add_edge("await_model_selection", END)
+    builder.add_edge("await_model_selection", "final_training")
+    builder.add_edge("final_training", END)
     builder.add_edge("selection_unavailable", END)
 
     if checkpointer is None:

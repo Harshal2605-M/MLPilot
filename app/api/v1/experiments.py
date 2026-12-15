@@ -3,12 +3,14 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import FileResponse
 from langgraph.types import Command
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
 from app.repositories import execution_repository, recommendation_repository
+from app.schemas.artifact_api import ArtifactStatusResponse
 from app.schemas.execution_history import ModelRunHistoryResponse
 from app.schemas.experiment_dashboard import ExperimentDashboardResponse
 from app.schemas.experiment_history import (
@@ -24,6 +26,7 @@ from app.schemas.recommendation_api import (
     SelectionRequest,
 )
 from app.services import (
+    artifact_service,
     dashboard_service,
     execution_service,
     experiment_service,
@@ -407,3 +410,117 @@ def retry_experiment_advisor(
         "advisor_status": result.get("advisor_status"),
         "recommendation_id": result.get("recommendation_id"),
     }
+
+
+def _artifact_response(experiment_id: UUID, artifact, state: dict | None = None) -> dict:
+    if artifact is None:
+        artifact_status = (state or {}).get("artifact_status", "not_started")
+        artifact_error = (state or {}).get("artifact_error")
+        if artifact_status == "verified":
+            artifact_status = "failed"
+            artifact_error = "Verified artifact metadata is unavailable."
+        return {
+            "experiment_id": experiment_id,
+            "status": artifact_status,
+            "final_run_id": (state or {}).get("final_run_id"),
+            "selection_id": (state or {}).get("selection_id"),
+            "error": artifact_error,
+        }
+    metadata = artifact.artifact_metadata or {}
+    response = {
+        "experiment_id": experiment_id,
+        "status": artifact.status,
+        "artifact_id": artifact.artifact_id,
+        "final_run_id": artifact.final_run_id,
+        "selection_id": artifact.selection_id,
+        "artifact_type": artifact.artifact_type,
+        "file_name": artifact.file_name,
+        "file_format": artifact.file_format,
+        "size_bytes": artifact.size_bytes,
+        "checksum_sha256": artifact.checksum_sha256 if artifact.status == "verified" else None,
+        "created_at": artifact.created_at,
+        "error": metadata.get("failure_message") if artifact.status == "failed" else None,
+    }
+    if artifact.status == "verified" and artifact_service.verify_artifact_file(artifact) is None:
+        response["status"] = "failed"
+        response["checksum_sha256"] = None
+        response["error"] = "Artifact integrity verification failed."
+    return response
+
+
+@router.get(
+    "/experiments/{experiment_id}/artifact",
+    response_model=ArtifactStatusResponse,
+)
+def get_experiment_artifact(
+    experiment_id: UUID,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+):
+    require_experiment(db, experiment_id)
+    artifact = artifact_service.get_current_selection_artifact(db, experiment_id)
+    state = request.app.state.experiment_graph.get_state(
+        {"configurable": {"thread_id": str(experiment_id)}}
+    ).values
+    return _artifact_response(experiment_id, artifact, state)
+
+
+@router.post(
+    "/experiments/{experiment_id}/artifact/retry",
+    response_model=ArtifactStatusResponse,
+)
+def retry_experiment_artifact(
+    experiment_id: UUID,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+):
+    require_experiment(db, experiment_id)
+    selection = recommendation_service.get_current_model_selection(db, experiment_id)
+    if selection is None:
+        raise HTTPException(status_code=409, detail="A persisted human selection is required.")
+    graph = request.app.state.experiment_graph
+    config = {"configurable": {"thread_id": str(experiment_id)}}
+    try:
+        state = graph.get_state(config)
+        if not state.values or str(state.values.get("experiment_id")) != str(experiment_id):
+            raise HTTPException(status_code=404, detail="Workflow checkpoint not found.")
+        if state.values.get("selection_status") != "selected":
+            raise HTTPException(status_code=409, detail="Workflow has no completed human selection.")
+        # Resume only M5.10. This deliberately bypasses candidate execution, ranking and Advisor.
+        result = graph.invoke(Command(goto="final_training"), config=config)
+    except HTTPException:
+        raise
+    except artifact_service.ArtifactGenerationInProgress as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    artifact = artifact_service.get_current_selection_artifact(db, experiment_id)
+    return _artifact_response(experiment_id, artifact, result)
+
+
+@router.get("/artifacts/{artifact_id}/download")
+def download_model_artifact(
+    artifact_id: UUID,
+    db: Annotated[Session, Depends(get_db)],
+):
+    artifact = recommendation_repository.get_artifact_by_id(db, artifact_id)
+    if artifact is None:
+        raise HTTPException(status_code=404, detail="Artifact not found.")
+    if artifact.status != "verified":
+        raise HTTPException(status_code=409, detail="Artifact is not ready for download.")
+    run = execution_repository.get_run_by_id(db, artifact.final_run_id)
+    selection = recommendation_service.get_current_model_selection(db, artifact.experiment_id)
+    if (
+        run is None or run.experiment_id != artifact.experiment_id
+        or run.run_type != "final_training"
+        or selection is None or selection.selection_id != artifact.selection_id
+    ):
+        raise HTTPException(status_code=404, detail="Artifact ownership could not be verified.")
+    path = artifact_service.verify_artifact_file(artifact)
+    if path is None:
+        raise HTTPException(status_code=409, detail="Artifact failed integrity verification.")
+    return FileResponse(
+        path,
+        media_type="application/octet-stream",
+        filename=artifact.file_name or f"{artifact.artifact_id}.pkl",
+    )

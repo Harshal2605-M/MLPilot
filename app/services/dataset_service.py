@@ -45,7 +45,7 @@ def store_dataset(df: pd.DataFrame) -> str:
     """Store a DataFrame and return its unique reference."""
 
     if not isinstance(df, pd.DataFrame):
-        raise ValueError("Input must be a Pandas DataFrame.")
+        raise ValueError("Input must be a Pandas DataFrame.")  # noqa: TRY004
 
     if df.empty:
         raise ValueError("Cannot store an empty dataset.")
@@ -72,7 +72,7 @@ def get_dataset_metadata(dataset_reference: str) -> dict:
     """
 
     if not isinstance(dataset_reference, str):
-        raise ValueError("Invalid dataset reference.")
+        raise ValueError("Invalid dataset reference.")  # noqa: TRY004
 
     try:
         validated_reference = str(
@@ -102,7 +102,7 @@ def load_dataset(dataset_reference: str) -> pd.DataFrame:
     """Retrieve a stored DataFrame using its unique reference."""
 
     if not isinstance(dataset_reference, str):
-        raise ValueError("Invalid dataset reference.")
+        raise ValueError("Invalid dataset reference.")  # noqa: TRY004
 
     try:
         validated_reference = str(
@@ -130,3 +130,33 @@ def load_dataset(dataset_reference: str) -> pd.DataFrame:
         ) from exc
 
     return df
+
+
+def load_dataset_snapshot(dataset_reference: str) -> tuple[pd.DataFrame, dict]:
+    """Load the dataset and identity metadata from the same immutable byte read."""
+    if not isinstance(dataset_reference, str):
+        raise ValueError("Invalid dataset reference.")  # noqa: TRY004
+    try:
+        validated_reference = str(uuid.UUID(dataset_reference))
+    except (ValueError, AttributeError) as exc:
+        raise ValueError("Invalid dataset reference.") from exc
+
+    file_path = DATASET_STORAGE_DIR / f"{validated_reference}.csv"
+    if not file_path.is_file():
+        raise ValueError("Dataset not found.")
+    content = file_path.read_bytes()
+    try:
+        df = pd.read_csv(BytesIO(content))
+    except (
+        pd.errors.EmptyDataError,
+        pd.errors.ParserError,
+        UnicodeDecodeError,
+    ) as exc:
+        raise ValueError("Stored dataset is invalid or corrupted.") from exc
+    metadata = {
+        "dataset_reference": validated_reference,
+        "dataset_filename": file_path.name,
+        "dataset_size_bytes": len(content),
+        "dataset_hash": hashlib.sha256(content).hexdigest(),
+    }
+    return df, metadata

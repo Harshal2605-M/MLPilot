@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     groq_model: str = "qwen/qwen3.8-27b"
 
     database_url: str
+    artifact_storage_dir: str = "data/artifacts"
 
     model_config = SettingsConfigDict(
         env_file=".env",

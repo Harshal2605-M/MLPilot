@@ -74,3 +74,9 @@ class ExperimentState(TypedDict, total=False):
     selected_preprocessing_config: dict[str, Any] | None
     selected_plan_id: str | None
     selected_plan_version: int | None
+
+    # M5.10 full-data training and artifact lifecycle.
+    artifact_status: Literal["not_started", "generating", "verified", "failed"]
+    artifact_id: str | None
+    final_run_id: str | None
+    artifact_error: str | None
