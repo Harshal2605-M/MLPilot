@@ -3,6 +3,7 @@ import json
 from textwrap import dedent
 
 from app.agent.llm_client import get_llm
+from app.ml.model_registry import get_models
 from app.schemas.planner_response import PlannerResponse
 
 
@@ -30,13 +31,15 @@ def build_planner_prompt(
     task_type,
     dataset_intelligence,
 ):
-    """Build the prompt for LLM-based metric selection."""
+    """Build the prompt for candidate model and metric selection."""
+
+    supported_models = list(get_models(task_type).keys())
 
     return dedent(f"""
     You are the Experiment Planner for MLPilot.
 
-    Your responsibility is to select evaluation metrics based on
-    the user's business objective and dataset characteristics.
+    Your responsibility is to propose candidate models and select
+    evaluation metrics based on the user's objective and dataset.
 
     IMPORTANT OUTPUT FORMAT:
 
@@ -47,6 +50,7 @@ def build_planner_prompt(
         "clarification_question": null,
         "plan": {{
             "task_type": "{task_type}",
+            "candidate_models": ["registered model identifier"],
             "primary_metric": "selected metric",
             "secondary_metric": "selected metric or null",
             "reasoning": "Evidence-based explanation"
@@ -70,6 +74,10 @@ def build_planner_prompt(
     6. Follow the existing metric selection rules.
     7. The status must be exactly "needs_clarification" or "plan_generated".
     8. Do not use spaces or alternative spellings in the status value.
+    9. Select one or more candidate_models from the supported model list.
+    10. Use the exact registered model identifiers shown below.
+    11. Do not return duplicate model identifiers or model code.
+    12. Explain why the selected models fit the dataset and objective.
 
     USER USE CASE:
     {use_case}
@@ -79,6 +87,9 @@ def build_planner_prompt(
 
     DATASET INTELLIGENCE:
     {json.dumps(dataset_intelligence, indent=2, default=str)}
+
+    SUPPORTED CANDIDATE MODELS FOR {task_type.upper()}:
+    {json.dumps(supported_models)}
 
     METRIC SELECTION RULES:
 
@@ -103,7 +114,7 @@ def build_planner_prompt(
     5. Consider target distribution and class imbalance.
     6. Use only the supplied dataset information.
     7. Do not invent dataset statistics.
-    8. Do not select models or preprocessing techniques.
+    8. Select only supported candidate models for this task.
     9. Provide evidence-based reasoning.
     10. If the use case is missing or insufficiently clear,
         request clarification instead of guessing.
@@ -113,7 +124,9 @@ def build_planner_prompt(
     IMPORTANT:
     - If clarification is needed, provide a specific question and no plan.
     - If the plan is generated, provide the task type, primary metric,
-      optional secondary metric and reasoning inside the plan object.
+    candidate_models, optional secondary metric and reasoning inside the
+    plan object. Do not select preprocessing options outside the existing
+    deterministic ML pipeline.
     """)
 
 
@@ -259,6 +272,9 @@ def revise_experiment_plan(
     DATASET INTELLIGENCE:
     {json.dumps(dataset_intelligence, indent=2, default=str)}
 
+    SUPPORTED CANDIDATE MODELS FOR {task_type.upper()}:
+    {json.dumps(list(get_models(task_type).keys()))}
+
     RULES:
     1. Return a valid JSON object matching PlannerResponse.
     2. Return status as exactly "plan_generated".
@@ -270,10 +286,13 @@ def revise_experiment_plan(
     8. Primary and secondary metrics must be different.
     9. Provide evidence-based reasoning.
     10. Do not invent dataset statistics.
-    11. Do not select models or preprocessing techniques.
+    11. Select only registered model identifiers and do not provide code.
     12. Do not blindly follow feedback that conflicts with
         the task type or supported metrics.
     13. Return JSON only. No Markdown code fences.
+    14. Return one or more unique candidate_models using exact identifiers
+        from the supported model list.
+    15. Explain the candidate model choices in reasoning.
 
     For classification, allowed metrics:
     accuracy, precision, recall, f1
@@ -288,13 +307,14 @@ def revise_experiment_plan(
         "clarification_question": null,
         "plan": {{
             "task_type": "{task_type}",
+            "candidate_models": ["registered model identifier"],
             "primary_metric": "selected metric",
             "secondary_metric": "selected metric or null",
             "reasoning": "Evidence-based explanation."
         }}
     }}
 
-    Do not place task_type, primary_metric, secondary_metric,
+    Do not place task_type, candidate_models, primary_metric, secondary_metric,
     or reasoning at the root level.
 
     All experiment plan fields must be nested inside "plan".

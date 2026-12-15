@@ -41,4 +41,9 @@ class PlannerResponse(BaseModel):
                     "Clarification question must be None when plan is generated."
                 )
 
+            if not self.plan.candidate_models:
+                raise ValueError(
+                    "Generated plans must include candidate models."
+                )
+
         return self

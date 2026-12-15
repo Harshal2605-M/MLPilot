@@ -1,17 +1,18 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from langgraph.types import Command
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
+from app.schemas.execution_history import ModelRunHistoryResponse
+from app.schemas.experiment_dashboard import ExperimentDashboardResponse
 from app.schemas.experiment_history import (
     ExperimentHistoryResponse,
     ExperimentPlanHistoryResponse,
 )
-from app.schemas.execution_history import ModelRunHistoryResponse
-from app.schemas.experiment_dashboard import ExperimentDashboardResponse
 from app.schemas.model_comparison import ExperimentComparisonResponse
 from app.schemas.recommendation_api import (
     RecommendationDetailResponse,
@@ -20,11 +21,12 @@ from app.schemas.recommendation_api import (
     SelectionItem,
     SelectionRequest,
 )
-from app.services import execution_service
-from app.services import experiment_service
-from app.services import recommendation_service
-from app.services import dashboard_service
-
+from app.services import (
+    dashboard_service,
+    execution_service,
+    experiment_service,
+    recommendation_service,
+)
 
 router = APIRouter()
 
@@ -153,6 +155,9 @@ def get_recommendation_details(
     if result is None:
         raise HTTPException(status_code=404, detail="Recommendation not found.")
     recommendation, recommended_model, candidates = result
+    evidence_snapshot = recommendation_service.public_advisor_evidence_snapshot(
+        recommendation
+    )
     return {
         "recommendation_id": recommendation.recommendation_id,
         "experiment_id": recommendation.experiment_id,
@@ -164,9 +169,18 @@ def get_recommendation_details(
         "reasoning_summary": recommendation.reasoning_summary,
         "created_at": recommendation.created_at,
         "completed_at": recommendation.completed_at,
+        "prompt_version": getattr(recommendation, "prompt_version", "legacy"),
+        "output_schema_version": getattr(recommendation, "output_schema_version", 1),
         "recommended_model": recommended_model,
         "response_payload": recommendation.response_payload,
         "candidates": candidates,
+        "evidence_snapshot": evidence_snapshot,
+        "advisor_error": (
+            getattr(recommendation, "error_message", None)
+            if recommendation.status == "failed"
+            and evidence_snapshot is not None
+            else None
+        ),
     }
 
 
@@ -233,3 +247,47 @@ def get_experiment_dashboard(
     if dashboard is None:
         raise HTTPException(status_code=404, detail="Experiment not found.")
     return dashboard
+
+
+@router.post("/experiments/{experiment_id}/advisor/retry")
+def retry_experiment_advisor(
+    experiment_id: UUID,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+):
+    require_experiment(db, experiment_id)
+    graph = request.app.state.experiment_graph
+    config = {"configurable": {"thread_id": str(experiment_id)}}
+    saved_state = graph.get_state(config)
+    if not saved_state.values:
+        raise HTTPException(status_code=404, detail="Workflow checkpoint not found.")
+
+    state = saved_state.values
+    if str(state.get("experiment_id")) != str(experiment_id):
+        raise HTTPException(status_code=404, detail="Workflow checkpoint does not match the experiment.")
+    ranking = (state.get("experiment_results") or {}).get("ranking") or {}
+    if state.get("approval_status") != "approved":
+        raise HTTPException(status_code=409, detail="Experiment plan is not approved.")
+    if state.get("execution_status") != "completed":
+        raise HTTPException(status_code=409, detail="Experiment execution is not complete.")
+    if state.get("ranking_status") != "completed":
+        raise HTTPException(status_code=409, detail="Deterministic ranking is not complete.")
+    if not ranking.get("ranking"):
+        raise HTTPException(status_code=409, detail="No eligible candidates are available for advice.")
+
+    try:
+        result = graph.invoke(
+            Command(
+                update={"advisor_status": "pending", "advisor_error": None},
+                goto="advisor",
+            ),
+            config=config,
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    return {
+        "experiment_id": experiment_id,
+        "advisor_status": result.get("advisor_status"),
+        "recommendation_id": result.get("recommendation_id"),
+    }

@@ -5,10 +5,9 @@ from uuid import UUID
 import pytest
 from langgraph.types import Command
 
-from app.workflow.graph import build_experiment_graph
 from app.schemas.experiment_plan import ExperimentPlan
 from app.schemas.planner_response import PlannerResponse
-
+from app.workflow.graph import build_experiment_graph
 
 MOCK_EXPERIMENT_ID = UUID(
     "00000000-0000-0000-0000-000000000006"
@@ -23,6 +22,7 @@ MOCK_PLAN_ID = UUID(
 def experiment_setup():
     plan = ExperimentPlan(
         task_type="classification",
+        candidate_models=["Logistic Regression"],
         primary_metric="accuracy",
         secondary_metric="f1",
         reasoning="Accuracy measures overall classification performance.",

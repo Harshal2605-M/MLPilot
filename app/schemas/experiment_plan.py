@@ -2,6 +2,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from app.ml.model_registry import get_models
 
 ClassificationMetric = Literal[
     "accuracy",
@@ -25,6 +26,11 @@ class ExperimentPlan(BaseModel):
     primary_metric: ClassificationMetric | RegressionMetric
 
     secondary_metric: ClassificationMetric | RegressionMetric | None = None
+
+    # None is retained only so historical plan JSON/checkpoints remain readable.
+    # New generated plans are required to provide a non-empty list by
+    # PlannerResponse and validate_plan_node.
+    candidate_models: list[str] | None = Field(default=None, min_length=1)
 
     reasoning: str = Field(
         min_length=10,
@@ -63,6 +69,18 @@ class ExperimentPlan(BaseModel):
             if self.primary_metric == self.secondary_metric:
                 raise ValueError(
                     "Primary and secondary metrics must be different"
+                )
+
+        if self.candidate_models is not None:
+            if len(self.candidate_models) != len(set(self.candidate_models)):
+                raise ValueError("Candidate models must not contain duplicates.")
+
+            supported_models = get_models(self.task_type)
+            unsupported_models = set(self.candidate_models) - set(supported_models)
+            if unsupported_models:
+                raise ValueError(
+                    "Unsupported candidate model(s) for "
+                    f"{self.task_type}: {sorted(unsupported_models)}"
                 )
 
         return self

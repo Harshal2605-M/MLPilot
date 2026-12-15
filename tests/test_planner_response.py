@@ -1,8 +1,8 @@
 import pytest
 from pydantic import ValidationError
 
-from app.schemas.planner_response import PlannerResponse
 from app.schemas.experiment_plan import ExperimentPlan
+from app.schemas.planner_response import PlannerResponse
 
 
 def test_valid_clarification_response():
@@ -22,6 +22,7 @@ def test_valid_generated_plan_response():
 
     plan = ExperimentPlan(
         task_type="classification",
+        candidate_models=["Logistic Regression"],
         primary_metric="recall",
         secondary_metric="precision",
         reasoning="Recall is important for identifying fraudulent transactions."
@@ -35,6 +36,7 @@ def test_valid_generated_plan_response():
 
     assert response.status == "plan_generated"
     assert response.plan.primary_metric == "recall"
+    assert response.plan.candidate_models == ["Logistic Regression"]
     assert response.clarification_question is None
 
 
@@ -56,3 +58,13 @@ def test_generated_plan_without_plan():
             clarification_question=None,
             plan=None
         )
+
+
+def test_generated_plan_without_candidate_models():
+    plan = ExperimentPlan(
+        task_type="classification",
+        primary_metric="recall",
+        reasoning="Recall prioritizes detecting the positive class.",
+    )
+    with pytest.raises(ValidationError, match="candidate models"):
+        PlannerResponse(status="plan_generated", plan=plan)

@@ -1,20 +1,21 @@
-from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, START, StateGraph
 
-from app.workflow.state import ExperimentState
 from app.workflow.nodes import (
-    initialize_experiment,
-    generate_plan_node,
-    validate_plan_node,
-    route_after_plan,
-    clarification_node,
+    advisor_node,
+    ai_revision_node,
     await_approval_node,
+    clarification_node,
+    execute_experiment_node,
+    generate_plan_node,
+    initialize_experiment,
+    manual_edit_node,
     process_approval_decision_node,
     route_after_approval,
-    ai_revision_node,
-    manual_edit_node, 
-    execute_experiment_node, 
+    route_after_plan,
+    validate_plan_node,
 )
+from app.workflow.state import ExperimentState
 
 
 def build_experiment_graph(checkpointer=None):
@@ -33,6 +34,7 @@ def build_experiment_graph(checkpointer=None):
     builder.add_node("ai_revision", ai_revision_node)
     builder.add_node("manual_edit", manual_edit_node)
     builder.add_node("execute_experiment", execute_experiment_node)
+    builder.add_node("advisor", advisor_node)
 
     # Define execution sequence
     builder.add_edge(START, "initialize")
@@ -71,7 +73,17 @@ def build_experiment_graph(checkpointer=None):
     )
     builder.add_edge("ai_revision", "validate_plan")
     builder.add_edge("manual_edit", "validate_plan")
-    builder.add_edge("execute_experiment", END)
+    builder.add_conditional_edges(
+        "execute_experiment",
+        lambda state: (
+            "advisor"
+            if state.get("execution_status") == "completed"
+            and state.get("ranking_status") == "completed"
+            else "end"
+        ),
+        {"advisor": "advisor", "end": END},
+    )
+    builder.add_edge("advisor", END)
 
     if checkpointer is None:
         checkpointer = MemorySaver()

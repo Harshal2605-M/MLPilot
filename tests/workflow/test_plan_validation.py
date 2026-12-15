@@ -3,9 +3,8 @@ from uuid import UUID
 
 import pytest
 
-from app.workflow.nodes import validate_plan_node
 from app.schemas.experiment_plan import ExperimentPlan
-
+from app.workflow.nodes import validate_plan_node
 
 MOCK_EXPERIMENT_ID = "00000000-0000-0000-0000-000000000010"
 MOCK_PLAN_ID = UUID("00000000-0000-0000-0000-000000000011")
@@ -14,6 +13,7 @@ MOCK_PLAN_ID = UUID("00000000-0000-0000-0000-000000000011")
 def create_valid_state():
     plan = ExperimentPlan(
         task_type="classification",
+        candidate_models=["Logistic Regression"],
         primary_metric="accuracy",
         secondary_metric="f1",
         reasoning=(
@@ -71,6 +71,7 @@ def test_missing_plan_raises_error():
 def test_task_type_mismatch_raises_error():
     plan = ExperimentPlan(
         task_type="regression",
+        candidate_models=["Linear Regression"],
         primary_metric="rmse",
         secondary_metric="mae",
         reasoning=(
@@ -94,6 +95,7 @@ def test_task_type_mismatch_raises_error():
 def test_unsupported_metric_raises_error():
     plan = ExperimentPlan.model_construct(
         task_type="classification",
+        candidate_models=["Logistic Regression"],
         primary_metric="roc_auc",
         secondary_metric="f1",
         reasoning=(
@@ -117,6 +119,7 @@ def test_unsupported_metric_raises_error():
 def test_invalid_reasoning_raises_error():
     plan = ExperimentPlan.model_construct(
         task_type="classification",
+        candidate_models=["Logistic Regression"],
         primary_metric="accuracy",
         secondary_metric="f1",
         reasoning="Too short",

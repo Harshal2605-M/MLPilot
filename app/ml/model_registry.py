@@ -1,9 +1,9 @@
 
-from sklearn.linear_model import LogisticRegression, LinearRegression
-from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
 from sklearn.svm import SVC, SVR
+from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 
 
 def get_classification_models():
@@ -72,3 +72,29 @@ def get_models(task_type):
     raise ValueError(
         "Unsupported task type. Choose classification or regression."
     )
+
+
+def get_selected_models(task_type, candidate_models=None):
+    """Return fresh registered models, optionally restricted to a plan list."""
+    registered_models = get_models(task_type)
+    if candidate_models is None:
+        return registered_models
+
+    if not isinstance(candidate_models, list) or not candidate_models:
+        raise ValueError("Candidate model selection must be a non-empty list.")
+    if any(not isinstance(name, str) for name in candidate_models):
+        raise ValueError("Candidate model identifiers must be strings.")
+    if len(candidate_models) != len(set(candidate_models)):
+        raise ValueError("Candidate model selection contains duplicates.")
+
+    unsupported = set(candidate_models) - set(registered_models)
+    if unsupported:
+        raise ValueError(
+            f"Unsupported candidate model(s) for {task_type}: "
+            f"{sorted(unsupported)}"
+        )
+
+    return {
+        model_name: registered_models[model_name]
+        for model_name in candidate_models
+    }

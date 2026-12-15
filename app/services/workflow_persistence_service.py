@@ -1,9 +1,14 @@
 
-from uuid import UUID
+import json
+from collections.abc import Mapping
+from typing import Any
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 
 from app.db.session import SessionLocal
+from app.models.approval_decision import ApprovalDecision
 from app.models.experiment import Experiment
 from app.models.experiment_plan import ExperimentPlan
 
@@ -42,7 +47,7 @@ def create_experiment_record(state: dict) -> UUID:
     )
 
     if not isinstance(execution_config, dict):
-        raise ValueError("Execution config must be a dictionary.")
+        raise ValueError("Execution config must be a dictionary.")  # noqa: TRY004
 
     execution_config = {
         "schema_version": 1,
@@ -230,3 +235,52 @@ def save_plan_version(
         experiment.current_plan_version = version
 
         return plan.plan_id
+
+
+def get_plan_version(plan_id: str | UUID, experiment_id: str | UUID):
+    """Load an immutable plan version for execution after human approval."""
+    plan_uuid = UUID(str(plan_id))
+    experiment_uuid = UUID(str(experiment_id))
+    with SessionLocal() as db:
+        plan = db.scalar(
+            select(ExperimentPlan).where(
+                ExperimentPlan.plan_id == plan_uuid,
+                ExperimentPlan.experiment_id == experiment_uuid,
+            )
+        )
+        return dict(plan.plan_data) if plan is not None else None
+
+
+def record_approval_audit(state: Mapping[str, Any], action: str) -> None:
+    """Mirror an already-validated checkpoint decision for audit only.
+
+    Checkpoint state remains authoritative; this record is never consulted to
+    grant execution permission.
+    """
+    experiment_id = UUID(str(state["experiment_id"]))
+    plan_id = UUID(str(state["current_plan_id"]))
+    decision = state.get("user_feedback") or {}
+    details = json.dumps(
+        {
+            "feedback": decision.get("feedback"),
+            "edits": decision.get("edits"),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    idempotency_key = uuid5(
+        NAMESPACE_URL,
+        f"mlpilot:approval:{experiment_id}:{plan_id}:{action}:{details}",
+    )
+    statement = insert(ApprovalDecision).values(
+        experiment_id=experiment_id,
+        plan_id=plan_id,
+        action=action,
+        feedback=details if details != '{"edits":null,"feedback":null}' else None,
+        idempotency_key=idempotency_key,
+    ).on_conflict_do_nothing(
+        index_elements=["experiment_id", "idempotency_key"],
+        index_where=ApprovalDecision.idempotency_key.is_not(None),
+    )
+    with SessionLocal.begin() as db:
+        db.execute(statement)

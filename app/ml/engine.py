@@ -1,3 +1,5 @@
+from datetime import UTC, datetime
+
 from app.agent.experiment_planner import generate_experiment_plan
 from app.ml.classification import train_classification_models
 from app.ml.dataset_intelligence import build_dataset_intelligence
@@ -29,6 +31,7 @@ def run_baseline_experiment(
     use_case=None,
     primary_metric=None,
     secondary_metric=None,
+    candidate_models=None,
 ):
     """
     Prepare a dataset, train multiple models, and evaluate them.
@@ -136,6 +139,7 @@ def run_baseline_experiment(
 
         primary_metric = experiment_plan.primary_metric
         secondary_metric = experiment_plan.secondary_metric
+        candidate_models = experiment_plan.candidate_models
 
         metric_configuration = {
             "primary_metric": primary_metric,
@@ -158,6 +162,7 @@ def run_baseline_experiment(
         "ordinal_categories": ordinal_categories,
         "approved_high_cardinality": approved_high_cardinality,
         "max_onehot_categories": max_onehot_categories,
+        "candidate_models": candidate_models,
     }
 
     # 8. Train all registered models.
@@ -182,6 +187,8 @@ def run_baseline_experiment(
                 "y_pred": None,
                 "evaluation_metrics": None,
                 "error": result["error"],
+                "started_at": result.get("started_at"),
+                "completed_at": datetime.now(UTC),
             }
             continue
 
@@ -207,6 +214,8 @@ def run_baseline_experiment(
                 "y_pred": y_pred,
                 "evaluation_metrics": evaluation_metrics,
                 "error": None,
+                "started_at": result.get("started_at"),
+                "completed_at": datetime.now(UTC),
             }
 
         # Isolate model evaluation failures so other models can continue.
@@ -216,7 +225,10 @@ def run_baseline_experiment(
                 "model": fitted_model,
                 "y_pred": None,
                 "evaluation_metrics": None,
-                "error": str(e),}
+                "error": str(e),
+                "started_at": result.get("started_at"),
+                "completed_at": datetime.now(UTC),
+            }
             
 
     # 10. Calculate experiment summary.
@@ -268,6 +280,7 @@ def run_baseline_experiment(
         "target_column": target_column,
         "use_case": use_case,
         "metric_configuration": metric_configuration,
+        "random_seed": random_state,
         "model": baseline_model,
         "model_results": model_results,
         "ranking": ranking_result,
@@ -278,6 +291,13 @@ def run_baseline_experiment(
         "y_test": y_test,
         "numerical_analysis": numerical_analysis,
         "categorical_analysis": categorical_analysis,
+        "preprocessing_config": {
+            "numerical_analysis": numerical_analysis,
+            "categorical_analysis": categorical_analysis,
+            "ordinal_categories": ordinal_categories or {},
+            "approved_high_cardinality": approved_high_cardinality or {},
+            "max_onehot_categories": max_onehot_categories,
+        },
         "excluded_features": excluded_features,
         "dataset_intelligence": dataset_intelligence,
     }

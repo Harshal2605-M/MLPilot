@@ -1,10 +1,12 @@
 from types import SimpleNamespace
+
 import pandas as pd
 import pytest
+from sklearn.linear_model import LinearRegression, LogisticRegression
 
-from sklearn.linear_model import LogisticRegression, LinearRegression
-from app.schemas.experiment_plan import ExperimentPlan
 from app.ml.engine import run_baseline_experiment
+from app.schemas.experiment_plan import ExperimentPlan
+
 
 @pytest.fixture
 def mock_planner(monkeypatch):
@@ -24,6 +26,11 @@ def mock_planner(monkeypatch):
 
         plan = ExperimentPlan(
             task_type=task_type,
+            candidate_models=(
+                ["Logistic Regression"]
+                if task_type == "classification"
+                else ["Linear Regression"]
+            ),
             primary_metric=primary_metric,
             secondary_metric=secondary_metric,
             reasoning="Metrics selected for the detected ML task.",

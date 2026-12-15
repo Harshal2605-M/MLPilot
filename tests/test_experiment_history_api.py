@@ -313,6 +313,113 @@ def test_recommendation_history_and_details(client, monkeypatch):
     assert "model_config" not in detail_body["recommended_model"]
 
 
+def test_failed_recommendation_detail_allows_no_recommended_model(client, monkeypatch):
+    experiment_id, recommendation_id = uuid4(), uuid4()
+    now = datetime.now(timezone.utc)
+    recommendation = SimpleNamespace(
+        recommendation_id=recommendation_id,
+        experiment_id=experiment_id,
+        plan_id=uuid4(),
+        status="failed",
+        provider="groq",
+        llm_model="configured-model",
+        recommended_run_id=None,
+        reasoning_summary=None,
+        created_at=now,
+        completed_at=now,
+        response_payload=None,
+        error_message="Advisor failed (TimeoutError).",
+    )
+    monkeypatch.setattr(
+        recommendation_service,
+        "get_recommendation_details",
+        lambda *_: (recommendation, None, []),
+    )
+
+    response = client.get(f"/api/v1/recommendations/{recommendation_id}")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "failed"
+    assert response.json()["recommended_run_id"] is None
+    assert response.json()["recommended_model"] is None
+
+
+def test_recommendation_detail_exposes_only_validated_advisor_evidence(client, monkeypatch):
+    experiment_id, recommendation_id = uuid4(), uuid4()
+    plan_id, run_id, metric_id = uuid4(), uuid4(), uuid4()
+    now = datetime.now(timezone.utc)
+    evidence_snapshot = {
+        "schema_version": 1,
+        "experiment_id": str(experiment_id),
+        "plan_id": str(plan_id),
+        "plan_version": 1,
+        "task_type": "classification",
+        "target_column": "label",
+        "business_use_case": "Predict the label",
+        "prediction_objective": "Predict the label",
+        "approved_candidate_models": ["Logistic Regression"],
+        "primary_metric": "accuracy",
+        "secondary_metric": None,
+        "primary_metric_direction": "maximize",
+        "secondary_metric_direction": None,
+        "dataset_profile": {"dataset_overview": {"rows": 20}},
+        "candidates": [{
+            "run_id": str(run_id),
+            "model_id": "Logistic Regression",
+            "model_name": "Logistic Regression",
+            "experiment_id": str(experiment_id),
+            "plan_id": str(plan_id),
+            "status": "completed",
+            "rank_position": 1,
+            "primary_metric_name": "accuracy",
+            "primary_metric_value": 0.9,
+            "secondary_metric_name": None,
+            "secondary_metric_value": None,
+            "evaluation_metrics": [{
+                "metric_id": str(metric_id),
+                "metric_name": "accuracy",
+                "metric_value": 0.9,
+                "metric_scope": "test",
+                "metric_details": None,
+            }],
+            "evidence_references": [f"{metric_id}#/metric_value"],
+        }],
+        "evidence_hash": "internal-fingerprint",
+        "prompt_version": "m5.8.4-v1",
+        "output_schema_version": 1,
+    }
+    recommendation = SimpleNamespace(
+        recommendation_id=recommendation_id,
+        experiment_id=experiment_id,
+        plan_id=plan_id,
+        status="failed",
+        provider="groq",
+        llm_model="configured-model",
+        recommended_run_id=None,
+        reasoning_summary=None,
+        created_at=now,
+        completed_at=now,
+        response_payload=None,
+        input_snapshot=evidence_snapshot,
+        error_message="Advisor failed (TimeoutError).",
+        prompt_version="m5.8.4-v1",
+        output_schema_version=1,
+    )
+    monkeypatch.setattr(
+        recommendation_service,
+        "get_recommendation_details",
+        lambda *_: (recommendation, None, []),
+    )
+
+    response = client.get(f"/api/v1/recommendations/{recommendation_id}")
+
+    assert response.status_code == 200
+    detail = response.json()
+    assert detail["evidence_snapshot"]["candidates"][0]["run_id"] == str(run_id)
+    assert "evidence_hash" not in detail["evidence_snapshot"]
+    assert detail["advisor_error"] == "Advisor failed (TimeoutError)."
+
+
 def test_selection_read_and_submit(client, monkeypatch):
     experiment_id, run_id = uuid4(), uuid4()
     selection = SimpleNamespace(

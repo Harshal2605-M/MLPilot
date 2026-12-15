@@ -1,5 +1,7 @@
 
 import json
+import logging
+from uuid import UUID
 
 from langgraph.types import interrupt
 
@@ -10,18 +12,29 @@ from app.agent.experiment_planner import (
 from app.ml.engine import run_baseline_experiment
 from app.ml.ranking import validate_metric_configuration
 from app.schemas.experiment_plan import ExperimentPlan
+from app.services.advisor_evidence_service import NoEligibleAdvisorCandidates
 from app.services.dataset_service import load_dataset
+from app.services.execution_service import (
+    persist_candidate_execution,
+    rank_persisted_candidate_runs,
+    update_experiment_execution_status,
+)
+from app.services.recommendation_service import advise_from_workflow_state
 from app.services.workflow_persistence_service import (
     create_experiment_record,
+    get_plan_version,
+    record_approval_audit,
     save_plan_version,
 )
 from app.workflow.state import ExperimentState
+
+logger = logging.getLogger(__name__)
 
 
 def initialize_experiment(state: ExperimentState) -> dict:
     """Initialize workflow state and persist the experiment record."""
 
-    experiment_id = create_experiment_record(state)
+    experiment_id = create_experiment_record(dict(state))
 
     return {
         "experiment_id": str(experiment_id),
@@ -48,6 +61,9 @@ def generate_plan_node(state: ExperimentState) -> dict:
             "clarification_question": response.clarification_question,
             "current_plan": None,
         }
+
+    if response.plan is None:
+        raise ValueError("Planner returned no plan.")
 
     return {
         "current_plan": response.plan,
@@ -84,6 +100,16 @@ def validate_plan_node(state: ExperimentState) -> dict:
     if not plan.reasoning or len(plan.reasoning.strip()) < 10:
         raise ValueError("Plan reasoning must contain meaningful information.")
 
+    # Revalidate checkpoint data as well as newly generated plans after the
+    # workflow's established validation errors have been reported.
+    plan = ExperimentPlan.model_validate(plan.model_dump())
+
+    if not plan.candidate_models:
+        raise ValueError(
+            "Experiment plan has no candidate models. Revise the legacy "
+            "plan to select supported candidates before approval."
+        )
+
     experiment_id = state.get("experiment_id")
     version = state.get("plan_version")
 
@@ -93,7 +119,7 @@ def validate_plan_node(state: ExperimentState) -> dict:
     if not isinstance(version, int) or version < 1:
         raise ValueError("Invalid plan version.")
 
-    created_by = state.get("plan_created_by", "llm")
+    created_by = state.get("plan_created_by") or "llm"
 
     if version == 1:
         source_plan_id = None
@@ -149,9 +175,13 @@ def clarification_node(state: ExperimentState) -> dict:
 def await_approval_node(state: ExperimentState) -> dict:
     """Pause workflow and wait for human approval."""
 
+    current_plan = state.get("current_plan")
+    if current_plan is None:
+        raise ValueError("Cannot request approval without an experiment plan.")
+
     user_decision = interrupt({
         "message": "Please review the experiment plan and choose an action.",
-        "experiment_plan": state["current_plan"].model_dump(),
+        "experiment_plan": current_plan.model_dump(),
         "plan_version": state["plan_version"],
         "available_actions": [
             "approve",
@@ -195,6 +225,14 @@ def process_approval_decision_node(state: ExperimentState) -> dict:
         "reject": "rejected",
         "cancel": "cancelled",
     }
+
+    if state.get("experiment_id") and state.get("current_plan_id"):
+        try:
+            record_approval_audit(state, action)
+        except Exception as exc:  # noqa: BLE001 - audit mirror cannot gate checkpoint approval
+            # Approval remains governed by the checkpoint; audit availability
+            # must not become a second gate.
+            logger.warning("Approval audit write failed (%s).", type(exc).__name__)
 
     return {
         "approval_status": status_mapping[action],
@@ -293,6 +331,7 @@ def manual_edit_node(state: ExperimentState) -> dict:
         raise ValueError("Manual edits must be a non-empty dictionary.")
 
     allowed_fields = {
+        "candidate_models",
         "primary_metric",
         "secondary_metric",
         "reasoning",
@@ -336,33 +375,108 @@ def execute_experiment_node(state: ExperimentState) -> dict:
     if current_plan is None:
         raise ValueError("Approved experiment plan is missing.")
 
-    # 1. Load the stored dataset.
-    df = load_dataset(state["dataset_reference"])
+    if not current_plan.candidate_models:
+        raise ValueError(
+            "Approved plan has no candidate model selection. Create a new "
+            "plan version with supported candidates before execution."
+        )
 
-    # 2. Execute M2 using human-approved metrics.
-    result = run_baseline_experiment(
-        df=df,
-        target_column=state["target_column"],
-        selected_task_type=state["task_type"],
-        use_case=state["use_case"],
-        primary_metric=current_plan.primary_metric,
-        secondary_metric=current_plan.secondary_metric,
+    plan_id = state.get("current_plan_id")
+    experiment_id = state.get("experiment_id")
+    if not plan_id or not experiment_id:
+        raise ValueError("Approved experiment plan persistence identifiers are missing.")
+    saved_plan_data = get_plan_version(plan_id, experiment_id)
+    if saved_plan_data is None:
+        raise ValueError("Approved experiment plan version was not found.")
+    approved_plan = ExperimentPlan.model_validate(saved_plan_data)
+    if approved_plan.model_dump() != current_plan.model_dump():
+        raise ValueError("Approved plan differs from its immutable persisted version.")
+    current_plan = approved_plan
+
+    update_experiment_execution_status(UUID(str(experiment_id)), "running")
+    try:
+        # 1. Load the stored dataset.
+        df = load_dataset(state["dataset_reference"])
+
+        # 2. Execute the approved candidate models deterministically.
+        result = run_baseline_experiment(
+            df=df,
+            target_column=state["target_column"],
+            selected_task_type=state["task_type"],
+            use_case=state["use_case"],
+            primary_metric=current_plan.primary_metric,
+            secondary_metric=current_plan.secondary_metric,
+            candidate_models=current_plan.candidate_models,
+        )
+
+        persisted = persist_candidate_execution(
+            experiment_id=UUID(str(experiment_id)),
+            plan_id=UUID(str(plan_id)),
+            model_results=result["model_results"],
+            preprocessing_config=result["preprocessing_config"],
+            random_seed=result.get("random_seed"),
+        )
+    except Exception:
+        update_experiment_execution_status(
+            UUID(str(experiment_id)), "failed", completed=True
+        )
+        raise
+
+    execution_status = (
+        "completed" if result.get("successful_models", 0) > 0 else "failed"
     )
+    ranking_status = "completed"
+    try:
+        result["ranking"] = rank_persisted_candidate_runs(
+            persisted, result["metric_configuration"]
+        )
+    except Exception:  # noqa: BLE001 - rank failure must not alter completed execution
+        ranking_status = "failed"
+        result["ranking"] = {
+            "ranking": [],
+            "top_models": [],
+            "excluded_models": {},
+        }
 
     # 3. Convert M2 output into a JSON-safe summary.
     experiment_summary = build_experiment_summary(result)
 
-    # 4. Update workflow execution status.
-    if result["status"] in ("completed", "partially_completed"):
-        execution_status = "completed"
-    else:
-        execution_status = "failed"
-
-    # 5. Return only serializable results.
+    # Return independent execution and ranking states.
     return {
         "execution_status": execution_status,
+        "ranking_status": ranking_status,
         "experiment_results": experiment_summary,
     }
+
+
+def advisor_node(state: ExperimentState) -> dict:
+    """Advise only after completed execution and deterministic ranking."""
+    if (
+        state.get("execution_status") != "completed"
+        or state.get("ranking_status") != "completed"
+    ):
+        return {"advisor_status": "skipped", "recommendation_id": None}
+
+    results = state.get("experiment_results") or {}
+    ranking = results.get("ranking") or {}
+    if not ranking.get("ranking"):
+        return {"advisor_status": "skipped", "recommendation_id": None}
+
+    try:
+        recommendation = advise_from_workflow_state(dict(state))
+        return {
+            "advisor_status": recommendation.status,
+            "recommendation_id": str(recommendation.recommendation_id),
+            "advisor_error": recommendation.error_message,
+        }
+    except NoEligibleAdvisorCandidates:
+        return {"advisor_status": "skipped", "recommendation_id": None}
+    except Exception as exc:  # noqa: BLE001 - Advisor failure is isolated from execution/ranking
+        return {
+            "advisor_status": "failed",
+            "recommendation_id": None,
+            "advisor_error": f"Advisor evidence or persistence failed ({type(exc).__name__}).",
+        }
 
 
 def build_experiment_summary(result: dict) -> dict:

@@ -1,7 +1,9 @@
+from datetime import UTC, datetime
+
 from sklearn.linear_model import LinearRegression
 
 from app.ml.model_pipeline import build_model_pipeline
-from app.ml.model_registry import get_regression_models
+from app.ml.model_registry import get_regression_models, get_selected_models
 
 
 def train_baseline_regressor(
@@ -59,6 +61,7 @@ def train_regression_models(
     ordinal_categories=None,
     approved_high_cardinality=None,
     max_onehot_categories=100,
+    candidate_models=None,
 ):
     """
     Train all registered regression models independently.
@@ -76,11 +79,16 @@ def train_regression_models(
             "Regression requires at least two distinct target values."
         )
 
-    models = get_regression_models()
+    models = (
+        get_regression_models()
+        if candidate_models is None
+        else get_selected_models("regression", candidate_models)
+    )
 
     results = {}
 
     for model_name, estimator in models.items():
+        started_at = datetime.now(UTC)
 
         try:
             pipeline = build_model_pipeline(
@@ -100,14 +108,18 @@ def train_regression_models(
                 "status": "completed",
                 "model": pipeline,
                 "error": None,
+                "started_at": started_at,
+                "completed_at": datetime.now(UTC),
             }
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - isolate per-model failures
 
             results[model_name] = {
                 "status": "failed",
                 "model": None,
                 "error": str(e),
+                "started_at": started_at,
+                "completed_at": datetime.now(UTC),
             }
 
     return results

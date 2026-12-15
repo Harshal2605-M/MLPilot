@@ -48,4 +48,10 @@ class ExperimentState(TypedDict, total=False):
         "completed",
         "failed",
     ]
+    ranking_status: Literal["not_started", "completed", "failed"]
     experiment_results: dict[str, Any]
+
+    # Advisor lifecycle is independent of execution and deterministic ranking.
+    advisor_status: Literal["not_started", "pending", "running", "completed", "failed", "skipped"]
+    recommendation_id: str | None
+    advisor_error: str | None

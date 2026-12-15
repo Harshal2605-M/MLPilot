@@ -1,10 +1,9 @@
 
 from uuid import UUID
 
-from app.workflow.graph import build_experiment_graph
 from app.schemas.experiment_plan import ExperimentPlan
 from app.schemas.planner_response import PlannerResponse
-
+from app.workflow.graph import build_experiment_graph
 
 MOCK_EXPERIMENT_ID = UUID(
     "00000000-0000-0000-0000-000000000001"
@@ -36,6 +35,7 @@ def test_plan_generated_routes_to_approval(monkeypatch):
         status="plan_generated",
         plan=ExperimentPlan(
             task_type="classification",
+            candidate_models=["Logistic Regression"],
             primary_metric="accuracy",
             secondary_metric="f1",
             reasoning=(

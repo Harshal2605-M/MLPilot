@@ -87,7 +87,9 @@ def count_runs_by_experiment(
     return db.scalar(statement) or 0
 
 
-def list_candidate_runs(db: Session, experiment_id: UUID) -> list[ModelRun]:
+def list_candidate_runs(
+    db: Session, experiment_id: UUID, plan_id: UUID | None = None
+) -> list[ModelRun]:
     """Return candidate evaluation runs, excluding final retraining runs."""
     statement = (
         select(ModelRun)
@@ -95,6 +97,8 @@ def list_candidate_runs(db: Session, experiment_id: UUID) -> list[ModelRun]:
         .where(ModelRun.run_type == "candidate")
         .order_by(ModelRun.created_at.asc())
     )
+    if plan_id is not None:
+        statement = statement.where(ModelRun.plan_id == plan_id)
     return list(db.scalars(statement).all())
 
 

@@ -49,6 +49,10 @@ class RecommendationDetailResponse(RecommendationHistoryItem):
     recommended_model: RecommendedModel | None
     response_payload: dict | None
     candidates: list[RecommendationCandidateItem]
+    prompt_version: str
+    output_schema_version: int
+    evidence_snapshot: dict | None = None
+    advisor_error: str | None = None
 
 
 class SelectionRequest(BaseModel):

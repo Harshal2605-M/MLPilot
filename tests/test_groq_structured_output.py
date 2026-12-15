@@ -23,6 +23,7 @@ def test_groq_structured_output():
             "clarification_question": null,
             "plan": {
                 "task_type": "classification",
+            "candidate_models": ["Logistic Regression", "Random Forest"],
                 "primary_metric": "recall",
                 "secondary_metric": "precision",
                 "reasoning": "Recall is important for fraud detection because

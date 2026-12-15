@@ -12,6 +12,7 @@ from app.schemas.planner_response import PlannerResponse
 def current_plan():
     return ExperimentPlan(
         task_type="classification",
+        candidate_models=["Logistic Regression"],
         primary_metric="accuracy",
         secondary_metric="f1",
         reasoning="Accuracy provides a general measure of classification performance.",
@@ -38,6 +39,7 @@ def dataset_intelligence():
 def valid_response():
     revised_plan = ExperimentPlan(
         task_type="classification",
+        candidate_models=["Random Forest"],
         primary_metric="f1",
         secondary_metric="recall",
         reasoning="F1 balances precision and recall for this classification task.",
@@ -152,6 +154,7 @@ def test_revised_plan_wrong_task_type(
 ):
     wrong_plan = ExperimentPlan(
         task_type="regression",
+        candidate_models=["Linear Regression"],
         primary_metric="rmse",
         secondary_metric="mae",
         reasoning="RMSE measures the prediction error magnitude.",
@@ -171,12 +174,11 @@ def test_revised_plan_wrong_task_type(
     with patch(
         "app.agent.experiment_planner.get_llm",
         return_value=mock_llm,
-    ):
-        with pytest.raises(ValueError, match="does not match"):
-            revise_experiment_plan(
-                current_plan=current_plan,
-                user_feedback="Change the primary metric.",
-                use_case="Predict customer churn",
-                task_type="classification",
-                dataset_intelligence=dataset_intelligence,
-            )
+    ), pytest.raises(ValueError, match="does not match"):
+        revise_experiment_plan(
+            current_plan=current_plan,
+            user_feedback="Change the primary metric.",
+            use_case="Predict customer churn",
+            task_type="classification",
+            dataset_intelligence=dataset_intelligence,
+        )

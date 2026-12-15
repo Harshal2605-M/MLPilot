@@ -1,9 +1,23 @@
-import pytest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+import pytest
+
+from app.agent.experiment_planner import (
+    build_planner_prompt,
+    generate_experiment_plan,
+    validate_planner_inputs,
+)
 from app.schemas.experiment_plan import ExperimentPlan
 from app.schemas.planner_response import PlannerResponse
-from app.agent.experiment_planner import validate_planner_inputs, build_planner_prompt, generate_experiment_plan
+
+
+def mock_planner(monkeypatch, response):
+    structured_llm = MagicMock()
+    structured_llm.invoke.return_value = response
+    llm = MagicMock()
+    llm.with_structured_output.return_value = structured_llm
+    monkeypatch.setattr("app.agent.experiment_planner.get_llm", lambda: llm)
+    return structured_llm
 
 
 def test_valid_planner_inputs():
@@ -99,6 +113,19 @@ def test_regression_prompt():
     assert "mae" in prompt
 
 
+def test_prompt_lists_only_registered_models_for_the_task():
+    prompt = build_planner_prompt(
+        use_case="Predict customer churn",
+        task_type="classification",
+        dataset_intelligence={"target_analysis": {}},
+    )
+    assert '"Logistic Regression"' in prompt
+    assert '"Support Vector Machine"' in prompt
+    assert '"Linear Regression"' not in prompt
+    assert "candidate_models" in prompt
+    assert "Do not return duplicate model identifiers" in prompt
+
+
 
 def test_missing_use_case_returns_clarification():
 
@@ -116,7 +143,18 @@ def test_missing_use_case_returns_clarification():
         mock_llm.assert_not_called()
 
 
-def test_classification_experiment_plan():
+def test_classification_experiment_plan(monkeypatch):
+    mock_planner(monkeypatch, {
+        "status": "plan_generated",
+        "clarification_question": None,
+        "plan": {
+            "task_type": "classification",
+            "candidate_models": ["Logistic Regression", "Random Forest"],
+            "primary_metric": "f1",
+            "secondary_metric": "recall",
+            "reasoning": "F1 balances precision and recall for the imbalanced target.",
+        },
+    })
 
     response = generate_experiment_plan(
         use_case="Detect fraudulent transactions. Missing fraud cases are costly.",
@@ -134,7 +172,18 @@ def test_classification_experiment_plan():
     assert response.plan.task_type == "classification"
 
 
-def test_regression_experiment_plan():
+def test_regression_experiment_plan(monkeypatch):
+    mock_planner(monkeypatch, {
+        "status": "plan_generated",
+        "clarification_question": None,
+        "plan": {
+            "task_type": "regression",
+            "candidate_models": ["Linear Regression", "Random Forest"],
+            "primary_metric": "mae",
+            "secondary_metric": "rmse",
+            "reasoning": "MAE prioritizes average error while RMSE highlights large errors.",
+        },
+    })
 
     response = generate_experiment_plan(
         use_case="Predict house prices. Large prediction errors are costly.",
@@ -152,7 +201,12 @@ def test_regression_experiment_plan():
     assert response.plan.task_type == "regression"
 
 
-def test_unclear_use_case_requests_clarification():
+def test_unclear_use_case_requests_clarification(monkeypatch):
+    mock_planner(monkeypatch, {
+        "status": "needs_clarification",
+        "clarification_question": "What prediction objective matters most?",
+        "plan": None,
+    })
 
     response = generate_experiment_plan(
         use_case="I want to build a model.",

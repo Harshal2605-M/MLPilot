@@ -2,14 +2,15 @@
 import pytest
 from pydantic import ValidationError
 
-from app.workflow.nodes import manual_edit_node
 from app.schemas.experiment_plan import ExperimentPlan
+from app.workflow.nodes import manual_edit_node
 
 
 @pytest.fixture
 def current_plan():
     return ExperimentPlan(
         task_type="classification",
+        candidate_models=["Logistic Regression", "Random Forest"],
         primary_metric="accuracy",
         secondary_metric="f1",
         reasoning="Accuracy provides an overall classification measure.",
@@ -39,6 +40,9 @@ def test_valid_manual_edit(base_state):
 
     assert result["current_plan"].primary_metric == "recall"
     assert result["current_plan"].secondary_metric == "f1"
+    assert result["current_plan"].candidate_models == [
+        "Logistic Regression", "Random Forest"
+    ]
     assert result["plan_version"] == 2
     assert result["approval_status"] == "pending"
     assert result["user_feedback"] == {}

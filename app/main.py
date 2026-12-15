@@ -232,6 +232,8 @@ async def start_experiment_workflow(
             "dataset_intelligence": context["dataset_intelligence"],
             "approval_status": "pending",
             "execution_status": "not_started",
+            "ranking_status": "not_started",
+            "advisor_status": "not_started",
         }
 
         # 7. Configure persistent workflow thread.
@@ -351,6 +353,9 @@ async def submit_experiment_decision(
             ),
             "approval_status": approval_status,
             "execution_status": execution_status,
+            "ranking_status": result.get("ranking_status"),
+            "advisor_status": result.get("advisor_status"),
+            "recommendation_id": result.get("recommendation_id"),
             "message": message,
         }
 
@@ -393,6 +398,9 @@ async def get_experiment_status(
         "experiment_id": experiment_id,
         "approval_status": state.get("approval_status"),
         "execution_status": state.get("execution_status"),
+        "ranking_status": state.get("ranking_status"),
+        "advisor_status": state.get("advisor_status"),
+        "recommendation_id": state.get("recommendation_id"),
         "plan_version": state.get("plan_version"),
         "current_plan": (
             current_plan.model_dump()
@@ -472,6 +480,9 @@ async def get_experiment_results(
             "experiment_id": experiment_id,
             "approval_status": state.get("approval_status"),
             "execution_status": state.get("execution_status"),
+            "ranking_status": state.get("ranking_status"),
+            "advisor_status": state.get("advisor_status"),
+            "recommendation_id": state.get("recommendation_id"),
             "experiment_results": state.get("experiment_results"),
         })
     )

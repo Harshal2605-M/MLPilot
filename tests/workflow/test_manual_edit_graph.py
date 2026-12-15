@@ -4,10 +4,9 @@ from uuid import UUID
 
 from langgraph.types import Command
 
-from app.workflow.graph import build_experiment_graph
 from app.schemas.experiment_plan import ExperimentPlan
 from app.schemas.planner_response import PlannerResponse
-
+from app.workflow.graph import build_experiment_graph
 
 MOCK_EXPERIMENT_ID = UUID(
     "00000000-0000-0000-0000-000000000005"
@@ -43,6 +42,7 @@ def test_complete_manual_edit_cycle():
 
     initial_plan = ExperimentPlan(
         task_type="classification",
+        candidate_models=["Logistic Regression"],
         primary_metric="accuracy",
         secondary_metric="f1",
         reasoning=(

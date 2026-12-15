@@ -1,17 +1,16 @@
 
 import json
+from types import SimpleNamespace
 from uuid import UUID
 
 import pandas as pd
+from langgraph.types import Command
 from sklearn.datasets import make_classification
 
-from langgraph.types import Command
-
-from app.workflow.graph import build_experiment_graph
 from app.schemas.experiment_plan import ExperimentPlan
 from app.schemas.planner_response import PlannerResponse
 from app.services import dataset_service
-
+from app.workflow.graph import build_experiment_graph
 
 MOCK_EXPERIMENT_ID = UUID(
     "00000000-0000-0000-0000-000000000003"
@@ -87,6 +86,7 @@ def test_complete_experiment_execution_cycle(
         status="plan_generated",
         plan=ExperimentPlan(
             task_type="classification",
+            candidate_models=["Logistic Regression"],
             primary_metric="recall",
             secondary_metric="f1",
             reasoning=(
@@ -95,6 +95,44 @@ def test_complete_experiment_execution_cycle(
                 "a balance between precision and recall."
             ),
         ),
+    )
+
+    monkeypatch.setattr(
+        "app.workflow.nodes.get_plan_version",
+        lambda plan_id, experiment_id: mock_response.plan.model_dump(),
+    )
+    monkeypatch.setattr(
+        "app.workflow.nodes.update_experiment_execution_status",
+        lambda *args, **kwargs: None,
+    )
+
+    def persist_fake(
+        *, experiment_id, plan_id, model_results, preprocessing_config, random_seed
+    ):
+        persisted = []
+        for index, (model_name, model_result) in enumerate(model_results.items()):
+            run = SimpleNamespace(
+                run_id=UUID(f"00000000-0000-0000-0000-{index + 100:012d}"),
+                experiment_id=experiment_id,
+                model_name=model_name,
+                model_key="logistic_regression",
+                status=model_result["status"],
+            )
+            metric_records = [
+                SimpleNamespace(
+                    metric_name=name,
+                    metric_value=value,
+                    metric_scope="test",
+                    metric_details=None,
+                )
+                for name, value in (model_result["evaluation_metrics"] or {}).items()
+                if isinstance(value, (int, float))
+            ]
+            persisted.append((run, metric_records))
+        return persisted
+
+    monkeypatch.setattr(
+        "app.workflow.nodes.persist_candidate_execution", persist_fake
     )
 
     monkeypatch.setattr(
@@ -174,7 +212,7 @@ def test_complete_experiment_execution_cycle(
     }
 
     # 12. Verify model execution results.
-    assert experiment_results["total_models"] == 5
+    assert experiment_results["total_models"] == 1
 
     assert (
         experiment_results["successful_models"]
@@ -189,6 +227,11 @@ def test_complete_experiment_execution_cycle(
 
     # 13. Verify ranking information.
     assert "ranking" in experiment_results
+    if experiment_results["ranking"]["ranking"]:
+        ranked = experiment_results["ranking"]["ranking"][0]
+        assert ranked["run_id"]
+        assert ranked["experiment_id"] == str(MOCK_EXPERIMENT_ID)
+        assert ranked["rank_position"] == 1
 
     # 14. Verify dataset intelligence is preserved.
     assert "dataset_intelligence" in experiment_results

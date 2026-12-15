@@ -4,11 +4,10 @@ from uuid import UUID
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
-from app.models.model_recommendation import ModelRecommendation
-from app.models.recommendation_candidate import RecommendationCandidate
-from app.models.model_selection import ModelSelection
 from app.models.model_artifact import ModelArtifact
-
+from app.models.model_recommendation import ModelRecommendation
+from app.models.model_selection import ModelSelection
+from app.models.recommendation_candidate import RecommendationCandidate
 
 # ---------------------------------------------------------
 # RECOMMENDATIONS
@@ -39,6 +38,37 @@ def get_recommendation_by_id(
     )
 
     return db.scalar(statement)
+
+
+def update_recommendation(
+    db: Session,
+    recommendation: ModelRecommendation,
+    values: dict,
+) -> ModelRecommendation:
+    """Apply Advisor lifecycle fields within the caller's transaction."""
+    allowed = {
+        "status", "recommended_run_id", "reasoning_summary", "input_snapshot",
+        "response_payload", "error_message", "completed_at", "attempt_token",
+        "lease_expires_at",
+    }
+    invalid = set(values) - allowed
+    if invalid:
+        raise ValueError(f"Invalid recommendation update fields: {sorted(invalid)}")
+    for name, value in values.items():
+        setattr(recommendation, name, value)
+    db.flush()
+    return recommendation
+
+
+def update_candidate_explanations(
+    db: Session,
+    recommendation_id: UUID,
+    explanations: dict[UUID, str],
+) -> None:
+    candidates = get_candidates_by_recommendation(db, recommendation_id)
+    for candidate in candidates:
+        candidate.llm_explanation = explanations.get(candidate.run_id)
+    db.flush()
 
 
 def list_recommendations_by_experiment(
