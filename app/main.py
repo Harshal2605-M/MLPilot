@@ -1,25 +1,27 @@
 import math
-from uuid import uuid4
 from contextlib import asynccontextmanager
+from typing import Annotated
+from uuid import uuid4
 
 import numpy as np
-
-from fastapi import FastAPI, Request, UploadFile, File, Form, HTTPException
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
-from langgraph.types import Command
 from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.types import Command
 
-from app.schemas.workflow_decision import WorkflowDecision
 from app.config import settings
-from app.ml.profiling import profile_dataset
+from app.database import create_connection_pool
 from app.ml.engine import run_baseline_experiment
+from app.ml.profiling import profile_dataset
+from app.schemas.workflow_decision import WorkflowDecision
 from app.services.dataset_service import (
+    get_dataset_metadata,
     read_csv_upload,
     store_dataset,
 )
 from app.workflow.dataset_context import prepare_workflow_context
 from app.workflow.graph import build_experiment_graph
-from app.database import create_connection_pool
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -74,18 +76,23 @@ def make_json_safe(value):
 
     return value
 
-@app.get("/health") 
+
+@app.get("/health")
 def health_check():
-    return{
-        "status" : "healthy",
-        "app" : settings.app_name,
-        "version" : settings.app_version,
+    return {
+        "status": "healthy",
+        "app": settings.app_name,
+        "version": settings.app_version,
     }
 
-@app.post("/profile")
-async def profile_csv(file: UploadFile = File(...), target_column: str = Form(...)):
 
-    try :
+@app.post("/profile")
+async def profile_csv(
+    file: Annotated[UploadFile, File()],
+    target_column: str = Form(...),
+):
+
+    try:
         df = await read_csv_upload(file)
         profile = profile_dataset(df, target_column)
         return profile
@@ -93,15 +100,13 @@ async def profile_csv(file: UploadFile = File(...), target_column: str = Form(..
     except ValueError as exc:
         raise HTTPException(
             status_code=400,
-            detail=str(exc)
+            detail=str(exc),
         ) from exc
-
-
 
 
 @app.post("/experiment")
 async def run_experiment(
-    file: UploadFile = File(...),
+    file: Annotated[UploadFile, File()],
     target_column: str = Form(...),
     selected_task_type: str | None = Form(None),
     use_case: str | None = Form(None),
@@ -184,7 +189,7 @@ async def run_experiment(
 @app.post("/workflow/start")
 async def start_experiment_workflow(
     request: Request,
-    file: UploadFile = File(...),
+    file: Annotated[UploadFile, File()],
     target_column: str = Form(...),
     use_case: str | None = Form(None),
     selected_task_type: str | None = Form(None),
@@ -196,20 +201,28 @@ async def start_experiment_workflow(
         # 2. Store dataset and obtain unique reference.
         dataset_reference = store_dataset(df)
 
-        # 3. Prepare workflow context.
+        # 3. Retrieve metadata from the actual stored CSV.
+        dataset_metadata = get_dataset_metadata(
+            dataset_reference
+        )
+
+        # 4. Prepare workflow context.
         context = prepare_workflow_context(
             df=df,
             target_column=target_column,
             selected_task_type=selected_task_type,
         )
 
-        # 4. Generate unique experiment ID.
+        # 5. Generate unique experiment ID.
         experiment_id = str(uuid4())
 
-        # 5. Prepare LangGraph initial state.
+        # 6. Prepare LangGraph initial state.
         initial_state = {
             "experiment_id": experiment_id,
             "dataset_reference": dataset_reference,
+            "dataset_hash": dataset_metadata["dataset_hash"],
+            "dataset_filename": dataset_metadata["dataset_filename"],
+            "dataset_size_bytes": dataset_metadata["dataset_size_bytes"],
             "target_column": target_column,
             "use_case": use_case,
             "task_type": context["task_type"],
@@ -218,20 +231,20 @@ async def start_experiment_workflow(
             "execution_status": "not_started",
         }
 
-        # 6. Configure persistent workflow thread.
+        # 7. Configure persistent workflow thread.
         config = {
             "configurable": {
                 "thread_id": experiment_id,
             }
         }
 
-        # 7. Start LangGraph.
+        # 8. Start LangGraph.
         result = request.app.state.experiment_graph.invoke(
             initial_state,
             config=config,
         )
 
-        # 8. Handle clarification response.
+        # 9. Handle clarification response.
         if result.get("clarification_question"):
             return jsonable_encoder(
                 make_json_safe({
@@ -242,7 +255,7 @@ async def start_experiment_workflow(
                 })
             )
 
-        # 9. Return generated plan and approval information.
+        # 10. Return generated plan and approval information.
         return jsonable_encoder(
             make_json_safe({
                 "status": "awaiting_approval",
@@ -349,6 +362,7 @@ async def submit_experiment_decision(
             detail=str(exc),
         ) from exc
 
+
 @app.get("/workflow/{experiment_id}")
 async def get_experiment_status(
     experiment_id: str,
@@ -386,6 +400,7 @@ async def get_experiment_status(
 
     return jsonable_encoder(make_json_safe(response))
 
+
 @app.get("/workflow/{experiment_id}/history")
 async def get_experiment_plan_history(
     experiment_id: str,
@@ -414,6 +429,7 @@ async def get_experiment_plan_history(
             "plan_history": state.get("plan_history", []),
         })
     )
+
 
 @app.get("/workflow/{experiment_id}/results")
 async def get_experiment_results(

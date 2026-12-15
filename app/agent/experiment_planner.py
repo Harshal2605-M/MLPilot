@@ -16,8 +16,6 @@ def validate_planner_inputs(
     if not isinstance(use_case, str) or not use_case.strip():
         return False, "Please describe the objective of your ML task."
 
-    use_case = use_case.strip()
-
     if task_type not in {"classification", "regression"}:
         raise ValueError("Invalid task type.")
 
@@ -70,6 +68,8 @@ def build_planner_prompt(
     4. Include all required fields.
     5. Return JSON only. No Markdown code fences.
     6. Follow the existing metric selection rules.
+    7. The status must be exactly "needs_clarification" or "plan_generated".
+    8. Do not use spaces or alternative spellings in the status value.
 
     USER USE CASE:
     {use_case}
@@ -111,11 +111,68 @@ def build_planner_prompt(
         weighted-average metrics when used for Python ranking.
 
     IMPORTANT:
-    - Return status as either needs_clarification or plan_generated.
     - If clarification is needed, provide a specific question and no plan.
     - If the plan is generated, provide the task type, primary metric,
       optional secondary metric and reasoning inside the plan object.
     """)
+
+
+def _invoke_planner(prompt):
+    """
+    Invoke the LLM and validate its response.
+
+    Supports both dictionary responses from JSON mode and
+    already validated PlannerResponse objects from test doubles.
+    """
+
+    llm = get_llm()
+
+    structured_llm = llm.with_structured_output(
+        dict,
+        method="json_mode",
+    )
+
+    raw_response = structured_llm.invoke(prompt)
+
+    # Preserve compatibility with existing mocked LLM responses.
+    if isinstance(raw_response, PlannerResponse):
+        return raw_response
+
+    if not isinstance(raw_response, dict):
+        raise TypeError("Planner returned an invalid response format.")
+
+    response_data = dict(raw_response)
+
+    status = response_data.get("status")
+
+    if not isinstance(status, str):
+        raise TypeError("Planner response is missing a valid status.")
+
+    normalized_status = (
+        status.strip()
+        .lower()
+        .replace("-", "_")
+        .replace(" ", "_")
+    )
+
+    status_aliases = {
+        "needs_clarification": "needs_clarification",
+        "need_clarification": "needs_clarification",
+        "clarification_needed": "needs_clarification",
+        "plan_generated": "plan_generated",
+        "generated": "plan_generated",
+    }
+
+    normalized_status = status_aliases.get(normalized_status)
+
+    if normalized_status is None:
+        raise ValueError(
+            f"Planner returned an unsupported status: {status!r}"
+        )
+
+    response_data["status"] = normalized_status
+
+    return PlannerResponse.model_validate(response_data)
 
 
 def generate_experiment_plan(
@@ -123,16 +180,14 @@ def generate_experiment_plan(
     task_type,
     dataset_intelligence,
 ):
-    """Generate an experiment plan using the Groq LLM."""
+    """Generate an experiment plan using the configured LLM."""
 
-    # 1. Validate planner inputs.
     is_valid, message = validate_planner_inputs(
         use_case,
         task_type,
         dataset_intelligence,
     )
 
-    # 2. Request clarification if use case is missing.
     if not is_valid:
         return PlannerResponse(
             status="needs_clarification",
@@ -140,26 +195,14 @@ def generate_experiment_plan(
             plan=None,
         )
 
-    # 3. Build the LLM prompt.
     prompt = build_planner_prompt(
         use_case,
         task_type,
         dataset_intelligence,
     )
 
-    # 4. Initialize the LLM.
-    llm = get_llm()
+    response = _invoke_planner(prompt)
 
-    # 5. Configure structured output.
-    structured_llm = llm.with_structured_output(
-        PlannerResponse,
-        method="json_mode",
-    )
-
-    # 6. Generate the structured response.
-    response = structured_llm.invoke(prompt)
-
-    # 7. Verify that the generated response matches the task type.
     if (
         response.status == "plan_generated"
         and response.plan.task_type != task_type
@@ -180,7 +223,6 @@ def revise_experiment_plan(
 ):
     """Revise an existing experiment plan using human feedback."""
 
-    # 1. Validate revision inputs.
     if not isinstance(user_feedback, str) or not user_feedback.strip():
         raise ValueError("Revision feedback must not be empty.")
 
@@ -196,7 +238,6 @@ def revise_experiment_plan(
     if not isinstance(use_case, str) or not use_case.strip():
         raise ValueError("Use case must not be empty.")
 
-    # 2. Build revision prompt.
     prompt = dedent(f"""
     You are the Experiment Planner for MLPilot.
 
@@ -220,7 +261,7 @@ def revise_experiment_plan(
 
     RULES:
     1. Return a valid JSON object matching PlannerResponse.
-    2. Return status as plan_generated.
+    2. Return status as exactly "plan_generated".
     3. Preserve the existing task type.
     4. Follow the user's feedback where it is valid.
     5. Select metrics only from the existing allowed metric list.
@@ -242,8 +283,6 @@ def revise_experiment_plan(
 
     IMPORTANT OUTPUT FORMAT:
 
-    For a successful revision, return this exact JSON structure:
-
     {{
         "status": "plan_generated",
         "clarification_question": null,
@@ -261,18 +300,8 @@ def revise_experiment_plan(
     All experiment plan fields must be nested inside "plan".
     """)
 
-    # 3. Initialize LLM and structured output.
-    llm = get_llm()
+    response = _invoke_planner(prompt)
 
-    structured_llm = llm.with_structured_output(
-        PlannerResponse,
-        method="json_mode",
-    )
-
-    # 4. Generate revised plan.
-    response = structured_llm.invoke(prompt)
-
-    # 5. Validate revised response.
     if response.status != "plan_generated":
         raise ValueError(
             "AI revision must produce a valid experiment plan."

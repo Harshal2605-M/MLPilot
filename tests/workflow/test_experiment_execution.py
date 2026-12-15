@@ -1,6 +1,8 @@
 
-import pandas as pd
+import json
+from uuid import UUID
 
+import pandas as pd
 from sklearn.datasets import make_classification
 
 from langgraph.types import Command
@@ -11,11 +13,46 @@ from app.schemas.planner_response import PlannerResponse
 from app.services import dataset_service
 
 
+MOCK_EXPERIMENT_ID = UUID(
+    "00000000-0000-0000-0000-000000000003"
+)
+
+MOCK_PLAN_ID = UUID(
+    "00000000-0000-0000-0000-000000000013"
+)
+
+
+def mock_save_plan_version(
+    experiment_id,
+    version,
+    plan_data,
+    created_by="llm",
+    source_plan_id=None,
+):
+    """Mock plan-version database persistence."""
+    if version != 1:
+        raise ValueError(f"Unexpected plan version: {version}")
+
+    return MOCK_PLAN_ID
+
+
 def test_complete_experiment_execution_cycle(
     tmp_path,
     monkeypatch,
 ):
-    # 1. Generate a small synthetic classification dataset.
+    # 1. Mock database experiment-record creation.
+    monkeypatch.setattr(
+        "app.workflow.nodes.create_experiment_record",
+        lambda state: MOCK_EXPERIMENT_ID,
+    )
+
+    # 2. Mock plan-version persistence.
+    monkeypatch.setattr(
+        "app.workflow.nodes.save_plan_version",
+        mock_save_plan_version,
+    )
+
+    # 3. Generate a small synthetic classification dataset.
     X, y = make_classification(
         n_samples=120,
         n_features=4,
@@ -36,7 +73,7 @@ def test_complete_experiment_execution_cycle(
 
     df["target"] = y
 
-    # 2. Use temporary storage for the test dataset.
+    # 4. Use temporary storage for the test dataset.
     monkeypatch.setattr(
         dataset_service,
         "DATASET_STORAGE_DIR",
@@ -45,7 +82,7 @@ def test_complete_experiment_execution_cycle(
 
     dataset_reference = dataset_service.store_dataset(df)
 
-    # 3. Create a mocked initial experiment plan.
+    # 5. Create a mocked initial experiment plan.
     mock_response = PlannerResponse(
         status="plan_generated",
         plan=ExperimentPlan(
@@ -65,7 +102,7 @@ def test_complete_experiment_execution_cycle(
         lambda **kwargs: mock_response,
     )
 
-    # 4. Build the experiment graph.
+    # 6. Build the experiment graph.
     graph = build_experiment_graph()
 
     config = {
@@ -94,7 +131,7 @@ def test_complete_experiment_execution_cycle(
         },
     }
 
-    # 5. Start workflow.
+    # 7. Start workflow.
     paused_result = graph.invoke(
         initial_state,
         config=config,
@@ -105,8 +142,9 @@ def test_complete_experiment_execution_cycle(
     assert paused_result["approval_status"] == "pending"
     assert paused_result["execution_status"] == "not_started"
     assert paused_result["plan_version"] == 1
+    assert paused_result["current_plan_id"] == str(MOCK_PLAN_ID)
 
-    # 6. Approve the experiment plan.
+    # 8. Approve the experiment plan.
     approval_decision = {
         "action": "approve",
     }
@@ -116,10 +154,10 @@ def test_complete_experiment_execution_cycle(
         config=config,
     )
 
-    # 7. Verify human approval.
+    # 9. Verify human approval.
     assert final_result["approval_status"] == "approved"
 
-    # 8. Verify actual M2 execution.
+    # 10. Verify actual M2 execution.
     assert final_result["execution_status"] in {
         "completed",
         "failed",
@@ -129,13 +167,13 @@ def test_complete_experiment_execution_cycle(
 
     assert experiment_results is not None
 
-    # 9. Verify approved metrics reached M2.
+    # 11. Verify approved metrics reached M2.
     assert experiment_results["metric_configuration"] == {
         "primary_metric": "recall",
         "secondary_metric": "f1",
     }
 
-    # 10. Verify model execution results.
+    # 12. Verify model execution results.
     assert experiment_results["total_models"] == 5
 
     assert (
@@ -149,13 +187,11 @@ def test_complete_experiment_execution_cycle(
         dict,
     )
 
-    # 11. Verify ranking information.
+    # 13. Verify ranking information.
     assert "ranking" in experiment_results
 
-    # 12. Verify dataset intelligence is preserved.
+    # 14. Verify dataset intelligence is preserved.
     assert "dataset_intelligence" in experiment_results
 
-    # 13. Verify execution results are JSON serializable.
-    import json
-
+    # 15. Verify execution results are JSON serializable.
     json.dumps(experiment_results)

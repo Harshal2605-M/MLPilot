@@ -1,11 +1,15 @@
+
+import hashlib
 import uuid
-from pathlib import Path
-import pandas as pd
 from io import BytesIO
+from pathlib import Path
+
+import pandas as pd
 from fastapi import UploadFile
 
 
 async def read_csv_upload(file: UploadFile) -> pd.DataFrame:
+    """Read and validate an uploaded CSV file."""
 
     if not file.filename:
         raise ValueError("No file was uploaded")
@@ -15,7 +19,6 @@ async def read_csv_upload(file: UploadFile) -> pd.DataFrame:
 
     content = await file.read()
 
-    # 4. Check whether the uploaded file is empty
     if not content:
         raise ValueError("Uploaded file is empty")
 
@@ -33,17 +36,13 @@ async def read_csv_upload(file: UploadFile) -> pd.DataFrame:
     return df
 
 
-# Project root directory
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-# Dataset storage directory
 DATASET_STORAGE_DIR = PROJECT_ROOT / "data" / "uploads"
 
 
 def store_dataset(df: pd.DataFrame) -> str:
-    """
-    Store a DataFrame as a CSV file and return its unique reference.
-    """
+    """Store a DataFrame and return its unique reference."""
 
     if not isinstance(df, pd.DataFrame):
         raise ValueError("Input must be a Pandas DataFrame.")
@@ -51,37 +50,66 @@ def store_dataset(df: pd.DataFrame) -> str:
     if df.empty:
         raise ValueError("Cannot store an empty dataset.")
 
-    # Ensure storage directory exists.
     DATASET_STORAGE_DIR.mkdir(
         parents=True,
         exist_ok=True,
     )
 
-    # Generate a unique dataset reference.
     dataset_reference = str(uuid.uuid4())
 
-    # Create storage path.
     file_path = DATASET_STORAGE_DIR / f"{dataset_reference}.csv"
 
-    # Save DataFrame.
     df.to_csv(file_path, index=False)
 
     return dataset_reference
 
 
-def load_dataset(dataset_reference: str) -> pd.DataFrame:
+def get_dataset_metadata(dataset_reference: str) -> dict:
     """
-    Retrieve a stored DataFrame using its unique reference.
+    Retrieve metadata for a stored dataset.
+
+    SHA-256 is calculated from the actual stored CSV bytes.
     """
 
     if not isinstance(dataset_reference, str):
         raise ValueError("Invalid dataset reference.")
 
     try:
-        # Validate UUID format.
-        validated_reference = str(uuid.UUID(dataset_reference))
-    except (ValueError, AttributeError):
+        validated_reference = str(
+            uuid.UUID(dataset_reference)
+        )
+    except (ValueError, AttributeError) as exc:
+        raise ValueError("Invalid dataset reference.") from exc
+
+    file_path = (
+        DATASET_STORAGE_DIR / f"{validated_reference}.csv"
+    )
+
+    if not file_path.is_file():
+        raise ValueError("Dataset not found.")
+
+    content = file_path.read_bytes()
+
+    return {
+        "dataset_reference": validated_reference,
+        "dataset_filename": file_path.name,
+        "dataset_size_bytes": len(content),
+        "dataset_hash": hashlib.sha256(content).hexdigest(),
+    }
+
+
+def load_dataset(dataset_reference: str) -> pd.DataFrame:
+    """Retrieve a stored DataFrame using its unique reference."""
+
+    if not isinstance(dataset_reference, str):
         raise ValueError("Invalid dataset reference.")
+
+    try:
+        validated_reference = str(
+            uuid.UUID(dataset_reference)
+        )
+    except (ValueError, AttributeError) as exc:
+        raise ValueError("Invalid dataset reference.") from exc
 
     file_path = (
         DATASET_STORAGE_DIR / f"{validated_reference}.csv"
@@ -97,6 +125,8 @@ def load_dataset(dataset_reference: str) -> pd.DataFrame:
         pd.errors.ParserError,
         UnicodeDecodeError,
     ) as exc:
-        raise ValueError("Stored dataset is invalid or corrupted.") from exc
+        raise ValueError(
+            "Stored dataset is invalid or corrupted."
+        ) from exc
 
     return df

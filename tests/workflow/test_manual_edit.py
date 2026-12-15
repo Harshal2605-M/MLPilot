@@ -62,7 +62,7 @@ def test_missing_current_plan_raises_error(base_state):
 def test_invalid_user_feedback_raises_error(base_state):
     base_state["user_feedback"] = "invalid"
 
-    with pytest.raises(ValueError, match="Invalid user feedback"):
+    with pytest.raises(TypeError, match="Invalid user feedback"):
         manual_edit_node(base_state)
 
 

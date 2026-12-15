@@ -1,23 +1,20 @@
-from app.ml.ranking import rank_models
-from app.ml.preparation import (
-    detect_task_type,
-    validate_task_choice,
-    prepare_dataset,
-    split_train_test,
-    analyze_numeric_features,
-    analyze_categorical_features,
-)
-
-from app.ml.dataset_intelligence import build_dataset_intelligence
-from app.ml.classification import train_classification_models
-from app.ml.regression import train_regression_models
 from app.agent.experiment_planner import generate_experiment_plan
-
-
+from app.ml.classification import train_classification_models
+from app.ml.dataset_intelligence import build_dataset_intelligence
 from app.ml.evaluation import (
     evaluate_classification,
     evaluate_regression,
 )
+from app.ml.preparation import (
+    analyze_categorical_features,
+    analyze_numeric_features,
+    detect_task_type,
+    prepare_dataset,
+    split_train_test,
+    validate_task_choice,
+)
+from app.ml.ranking import rank_models
+from app.ml.regression import train_regression_models
 
 
 def run_baseline_experiment(
@@ -212,14 +209,15 @@ def run_baseline_experiment(
                 "error": None,
             }
 
-        except Exception as e:
+        # Isolate model evaluation failures so other models can continue.
+        except Exception as e:  # noqa: BLE001
             model_results[model_name] = {
                 "status": "failed",
                 "model": fitted_model,
                 "y_pred": None,
                 "evaluation_metrics": None,
-                "error": str(e),
-            }
+                "error": str(e),}
+            
 
     # 10. Calculate experiment summary.
     successful_models = sum(

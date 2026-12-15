@@ -51,7 +51,7 @@ def test_malformed_approval_decision_raises_error():
     }
 
     with pytest.raises(
-        ValueError,
+        TypeError,
         match="User decision must be a dictionary",
     ):
         process_approval_decision_node(state)

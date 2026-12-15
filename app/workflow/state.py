@@ -10,6 +10,9 @@ class ExperimentState(TypedDict, total=False):
 
     # Dataset information
     dataset_reference: str
+    dataset_hash: str
+    dataset_filename: str
+    dataset_size_bytes: int
     target_column: str
     use_case: str
 
@@ -19,9 +22,14 @@ class ExperimentState(TypedDict, total=False):
 
     # Experiment planning
     current_plan: ExperimentPlan | None
+    current_plan_id: str | None
     plan_version: int
     plan_history: list[dict[str, Any]]
     clarification_question: str
+
+    # Plan persistence metadata
+    plan_created_by: Literal["system", "user", "llm"] | None
+    source_plan_id: str | None
 
     # Human-in-the-loop decisions
     user_feedback: dict[str, Any]

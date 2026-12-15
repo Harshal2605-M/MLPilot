@@ -1,9 +1,35 @@
-from langgraph.types import Command
+
 from unittest.mock import patch
+from uuid import UUID
+
+from langgraph.types import Command
 
 from app.workflow.graph import build_experiment_graph
 from app.schemas.experiment_plan import ExperimentPlan
 from app.schemas.planner_response import PlannerResponse
+
+
+MOCK_EXPERIMENT_ID = UUID(
+    "00000000-0000-0000-0000-000000000004"
+)
+
+MOCK_PLAN_ID = UUID(
+    "00000000-0000-0000-0000-000000000014"
+)
+
+
+def mock_save_plan_version(
+    experiment_id,
+    version,
+    plan_data,
+    created_by="llm",
+    source_plan_id=None,
+):
+    """Mock plan-version database persistence."""
+    if version != 1:
+        raise ValueError(f"Unexpected plan version: {version}")
+
+    return MOCK_PLAN_ID
 
 
 def test_graph_pauses_for_human_approval(monkeypatch):
@@ -21,12 +47,19 @@ def test_graph_pauses_for_human_approval(monkeypatch):
         ),
     )
 
-    def mock_generate_plan(**kwargs):
-        return mock_response
+    monkeypatch.setattr(
+        "app.workflow.nodes.create_experiment_record",
+        lambda state: MOCK_EXPERIMENT_ID,
+    )
+
+    monkeypatch.setattr(
+        "app.workflow.nodes.save_plan_version",
+        mock_save_plan_version,
+    )
 
     monkeypatch.setattr(
         "app.workflow.nodes.generate_experiment_plan",
-        mock_generate_plan,
+        lambda **kwargs: mock_response,
     )
 
     graph = build_experiment_graph()
@@ -46,12 +79,14 @@ def test_graph_pauses_for_human_approval(monkeypatch):
 
     result = graph.invoke(initial_state, config=config)
 
-    # Verify that execution paused at human approval
+    # Verify that execution paused at human approval.
     assert "__interrupt__" in result
+
+    assert result["current_plan_id"] == str(MOCK_PLAN_ID)
 
     interrupt_data = result["__interrupt__"][0].value
 
-    # Verify interrupt payload
+    # Verify interrupt payload.
     assert interrupt_data["message"] == (
         "Please review the experiment plan and choose an action."
     )
@@ -66,9 +101,10 @@ def test_graph_pauses_for_human_approval(monkeypatch):
         "cancel",
     ]
 
-    assert interrupt_data["experiment_plan"]["primary_metric"] == "accuracy"
-
-
+    assert (
+        interrupt_data["experiment_plan"]["primary_metric"]
+        == "accuracy"
+    )
 
 
 def test_graph_resumes_after_human_decision(monkeypatch):
@@ -86,12 +122,19 @@ def test_graph_resumes_after_human_decision(monkeypatch):
         ),
     )
 
-    def mock_generate_plan(**kwargs):
-        return mock_response
+    monkeypatch.setattr(
+        "app.workflow.nodes.create_experiment_record",
+        lambda state: MOCK_EXPERIMENT_ID,
+    )
+
+    monkeypatch.setattr(
+        "app.workflow.nodes.save_plan_version",
+        mock_save_plan_version,
+    )
 
     monkeypatch.setattr(
         "app.workflow.nodes.generate_experiment_plan",
-        mock_generate_plan,
+        lambda **kwargs: mock_response,
     )
 
     initial_state = {
@@ -119,7 +162,6 @@ def test_graph_resumes_after_human_decision(monkeypatch):
         },
     ) as mock_execute:
 
-        # Build graph AFTER applying the mock.
         graph = build_experiment_graph()
 
         # 1. First invocation: workflow pauses.
@@ -131,6 +173,7 @@ def test_graph_resumes_after_human_decision(monkeypatch):
         assert "__interrupt__" in paused_result
         assert paused_result["approval_status"] == "pending"
         assert paused_result["execution_status"] == "not_started"
+        assert paused_result["current_plan_id"] == str(MOCK_PLAN_ID)
 
         # 2. Human approves the plan.
         decision = {

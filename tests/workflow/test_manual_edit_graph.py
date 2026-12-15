@@ -1,11 +1,42 @@
 
 from unittest.mock import patch
+from uuid import UUID
 
 from langgraph.types import Command
 
 from app.workflow.graph import build_experiment_graph
 from app.schemas.experiment_plan import ExperimentPlan
 from app.schemas.planner_response import PlannerResponse
+
+
+MOCK_EXPERIMENT_ID = UUID(
+    "00000000-0000-0000-0000-000000000005"
+)
+
+MOCK_PLAN_V1_ID = UUID(
+    "00000000-0000-0000-0000-000000000015"
+)
+
+MOCK_PLAN_V2_ID = UUID(
+    "00000000-0000-0000-0000-000000000016"
+)
+
+
+def mock_save_plan_version(
+    experiment_id,
+    version,
+    plan_data,
+    created_by="llm",
+    source_plan_id=None,
+):
+    """Mock plan-version persistence with unique IDs."""
+    if version == 1:
+        return MOCK_PLAN_V1_ID
+
+    if version == 2:
+        return MOCK_PLAN_V2_ID
+
+    raise ValueError(f"Unexpected plan version: {version}")
 
 
 def test_complete_manual_edit_cycle():
@@ -52,6 +83,16 @@ def test_complete_manual_edit_cycle():
 
     with (
         patch(
+            "app.workflow.nodes.create_experiment_record",
+            return_value=MOCK_EXPERIMENT_ID,
+        ) as mock_create_experiment,
+
+        patch(
+            "app.workflow.nodes.save_plan_version",
+            side_effect=mock_save_plan_version,
+        ) as mock_save_plan,
+
+        patch(
             "app.workflow.nodes.generate_experiment_plan",
             return_value=initial_response,
         ) as mock_generate,
@@ -76,6 +117,7 @@ def test_complete_manual_edit_cycle():
         assert "__interrupt__" in result_v1
         assert result_v1["plan_version"] == 1
         assert result_v1["current_plan"].primary_metric == "accuracy"
+        assert result_v1["current_plan_id"] == str(MOCK_PLAN_V1_ID)
 
         # 2. Request manual editing.
         manual_decision = {
@@ -94,6 +136,7 @@ def test_complete_manual_edit_cycle():
         assert "__interrupt__" in result_v2
         assert result_v2["plan_version"] == 2
         assert result_v2["current_plan"].primary_metric == "recall"
+        assert result_v2["current_plan_id"] == str(MOCK_PLAN_V2_ID)
         assert result_v2["approval_status"] == "pending"
 
         # 4. Verify plan history.
@@ -118,5 +161,11 @@ def test_complete_manual_edit_cycle():
             == "completed"
         )
 
+        mock_create_experiment.assert_called_once()
+        assert mock_save_plan.call_count == 2
         mock_generate.assert_called_once()
         mock_execute.assert_called_once()
+
+        # Verify the manual edit is persisted as a user-created version.
+        second_save_call = mock_save_plan.call_args_list[1]
+        assert second_save_call.kwargs["created_by"] == "user"

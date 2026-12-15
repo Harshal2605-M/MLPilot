@@ -1,20 +1,32 @@
+
 import json
 
 from langgraph.types import interrupt
+
 from app.agent.experiment_planner import (
     generate_experiment_plan,
     revise_experiment_plan,
 )
-from app.workflow.state import ExperimentState
-from app.schemas.experiment_plan import ExperimentPlan
-from app.ml.ranking import validate_metric_configuration
-from app.services.dataset_service import load_dataset
 from app.ml.engine import run_baseline_experiment
+from app.ml.ranking import validate_metric_configuration
+from app.schemas.experiment_plan import ExperimentPlan
+from app.services.dataset_service import load_dataset
+from app.services.workflow_persistence_service import (
+    create_experiment_record,
+    save_plan_version,
+)
+from app.workflow.state import ExperimentState
 
 
 def initialize_experiment(state: ExperimentState) -> dict:
+    """Initialize workflow state and persist the experiment record."""
+
+    experiment_id = create_experiment_record(state)
+
     return {
+        "experiment_id": str(experiment_id),
         "plan_version": 0,
+        "current_plan_id": None,
         "plan_history": [],
         "approval_status": "pending",
         "execution_status": "not_started",
@@ -44,10 +56,13 @@ def generate_plan_node(state: ExperimentState) -> dict:
             response.plan.model_dump()
         ],
         "clarification_question": "",
+        "plan_created_by": "llm",
+        "source_plan_id": None,
     }
 
+
 def validate_plan_node(state: ExperimentState) -> dict:
-    """Validate the generated experiment plan before human approval."""
+    """Validate and persist the current immutable plan version."""
 
     plan = state.get("current_plan")
 
@@ -69,9 +84,45 @@ def validate_plan_node(state: ExperimentState) -> dict:
     if not plan.reasoning or len(plan.reasoning.strip()) < 10:
         raise ValueError("Plan reasoning must contain meaningful information.")
 
+    experiment_id = state.get("experiment_id")
+    version = state.get("plan_version")
+
+    if not experiment_id:
+        raise ValueError("Experiment ID is missing.")
+
+    if not isinstance(version, int) or version < 1:
+        raise ValueError("Invalid plan version.")
+
+    created_by = state.get("plan_created_by", "llm")
+
+    if version == 1:
+        source_plan_id = None
+    else:
+        source_plan_id = state.get("source_plan_id")
+
+        if not source_plan_id:
+            source_plan_id = state.get("current_plan_id")
+
+        if not source_plan_id:
+            raise ValueError(
+                "Previous plan ID is required to persist a revised plan."
+            )
+
+    plan_id = save_plan_version(
+        experiment_id=experiment_id,
+        version=version,
+        plan_data=plan.model_dump(),
+        created_by=created_by,
+        source_plan_id=source_plan_id,
+    )
+
     return {
+        "current_plan_id": str(plan_id),
         "approval_status": "pending",
+        "plan_created_by": None,
+        "source_plan_id": None,
     }
+
 
 def route_after_plan(state: ExperimentState) -> str:
     """Determine the next node based on the planner response."""
@@ -89,6 +140,7 @@ def route_after_plan(state: ExperimentState) -> str:
 
 def clarification_node(state: ExperimentState) -> dict:
     """Mark the experiment as waiting for user clarification."""
+
     return {
         "approval_status": "pending",
     }
@@ -114,13 +166,14 @@ def await_approval_node(state: ExperimentState) -> dict:
         "user_feedback": user_decision,
     }
 
+
 def process_approval_decision_node(state: ExperimentState) -> dict:
     """Validate and process the human approval decision."""
 
     decision = state.get("user_feedback")
 
     if not isinstance(decision, dict):
-        raise ValueError("User decision must be a dictionary.")
+        raise TypeError("User decision must be a dictionary.")
 
     action = decision.get("action")
 
@@ -147,6 +200,7 @@ def process_approval_decision_node(state: ExperimentState) -> dict:
         "approval_status": status_mapping[action],
     }
 
+
 def route_after_approval(state: ExperimentState) -> str:
     """Route workflow based on the human approval decision."""
 
@@ -170,6 +224,7 @@ def route_after_approval(state: ExperimentState) -> str:
 
     raise ValueError(f"Cannot route invalid approval action: {action}")
 
+
 def ai_revision_node(state: ExperimentState) -> dict:
     """Generate a revised experiment plan using AI feedback."""
 
@@ -180,7 +235,7 @@ def ai_revision_node(state: ExperimentState) -> dict:
         raise ValueError("No existing experiment plan to revise.")
 
     if not isinstance(user_feedback, dict):
-        raise ValueError("Invalid user feedback.")
+        raise TypeError("Invalid user feedback.")
 
     if user_feedback.get("action") != "request_revision":
         raise ValueError("AI revision was not requested.")
@@ -212,7 +267,10 @@ def ai_revision_node(state: ExperimentState) -> dict:
         + [revised_plan.model_dump()],
         "approval_status": "pending",
         "user_feedback": {},
+        "plan_created_by": "llm",
+        "source_plan_id": state.get("current_plan_id"),
     }
+
 
 def manual_edit_node(state: ExperimentState) -> dict:
     """Apply user-provided edits to the experiment plan."""
@@ -224,7 +282,7 @@ def manual_edit_node(state: ExperimentState) -> dict:
         raise ValueError("No existing experiment plan to edit.")
 
     if not isinstance(user_feedback, dict):
-        raise ValueError("Invalid user feedback.")
+        raise TypeError("Invalid user feedback.")
 
     if user_feedback.get("action") != "manual_edit":
         raise ValueError("Manual editing was not requested.")
@@ -260,8 +318,9 @@ def manual_edit_node(state: ExperimentState) -> dict:
         + [updated_plan.model_dump()],
         "approval_status": "pending",
         "user_feedback": {},
+        "plan_created_by": "user",
+        "source_plan_id": state.get("current_plan_id"),
     }
-
 
 
 def execute_experiment_node(state: ExperimentState) -> dict:
@@ -294,9 +353,7 @@ def execute_experiment_node(state: ExperimentState) -> dict:
     experiment_summary = build_experiment_summary(result)
 
     # 4. Update workflow execution status.
-    if result["status"] == "completed":
-        execution_status = "completed"
-    elif result["status"] == "partially_completed":
+    if result["status"] in ("completed", "partially_completed"):
         execution_status = "completed"
     else:
         execution_status = "failed"
@@ -319,22 +376,23 @@ def build_experiment_summary(result: dict) -> dict:
             "evaluation_metrics": model_result["evaluation_metrics"],
             "error": model_result["error"],
         }
+
     summary = {
         "status": result["status"],
-            "task_type": result["task_type"],
-            "target_column": result["target_column"],
-            "use_case": result["use_case"],
-            "metric_configuration": result["metric_configuration"],
-            "ranking": result["ranking"],
-            "successful_models": result["successful_models"],
-            "failed_models": result["failed_models"],
-            "total_models": result["total_models"],
-            "model_results": model_results,
-            "numerical_analysis": result["numerical_analysis"],
-            "categorical_analysis": result["categorical_analysis"],
-            "excluded_features": result["excluded_features"],
-            "dataset_intelligence": result["dataset_intelligence"],
+        "task_type": result["task_type"],
+        "target_column": result["target_column"],
+        "use_case": result["use_case"],
+        "metric_configuration": result["metric_configuration"],
+        "ranking": result["ranking"],
+        "successful_models": result["successful_models"],
+        "failed_models": result["failed_models"],
+        "total_models": result["total_models"],
+        "model_results": model_results,
+        "numerical_analysis": result["numerical_analysis"],
+        "categorical_analysis": result["categorical_analysis"],
+        "excluded_features": result["excluded_features"],
+        "dataset_intelligence": result["dataset_intelligence"],
     }
+
     json.dumps(summary)
     return summary
-
